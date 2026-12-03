@@ -1,0 +1,590 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ConceptLab — Conceptual Framework &amp; Causal Super Learner Workbench</title>
+  <link rel="stylesheet" href="/static/css/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-logo">CL</div>
+      <div>
+        <div class="brand-title">ConceptLab</div>
+        <div class="brand-sub">Multi-Dataset Discovery · Causal DAG · R-Powered Super Learner</div>
+      </div>
+    </div>
+
+    <div class="topbar-controls">
+      <div class="control-group">
+        <select id="projectSelect" title="Select Project"></select>
+        <button id="btnNewProject" class="btn btn-sm">+ New Project</button>
+      </div>
+      <div class="control-group">
+        <select id="versionSelect" title="Active Framework Version"></select>
+        <button id="btnCompareVersions" class="btn btn-sm" disabled>Compare</button>
+      </div>
+      <button id="btnRPackages" class="btn btn-sm" title="Install CRAN R Packages &amp; Configure Rscript">
+        <span id="rStatusDot" style="width:8px;height:8px;border-radius:50%;background:#64748b;display:inline-block;"></span>
+        R Packages
+      </button>
+      <button id="btnLLMSettings" class="btn btn-sm">
+        <span id="llmStatusDot" style="width:8px;height:8px;border-radius:50%;background:#64748b;display:inline-block;"></span>
+        LLM Advisor
+      </button>
+    </div>
+  </header>
+
+  <nav class="stepper" id="stageTabs">
+    <button class="step-tab active" data-stage="datasets">
+      <span class="step-num">1</span>
+      <span>Datasets &amp; Alignment</span>
+    </button>
+    <button class="step-tab" data-stage="discovery">
+      <span class="step-num">2</span>
+      <span>Multi-Machine Discovery</span>
+    </button>
+    <button class="step-tab" data-stage="studio">
+      <span class="step-num">3</span>
+      <span>Framework Studio</span>
+    </button>
+    <button class="step-tab" data-stage="modeling">
+      <span class="step-num">4</span>
+      <span>Causal Super Learner &amp; Models</span>
+    </button>
+    <button class="step-tab" data-stage="evaluation">
+      <span class="step-num">5</span>
+      <span>Diagnostics &amp; Fix Studio</span>
+    </button>
+  </nav>
+
+  <main class="main-wrap">
+    <!-- STAGE 1: DATASETS -->
+    <section id="stage-datasets" class="stage-panel active">
+      <div class="stack">
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">Upload Dataset Series</h2>
+              <span class="badge badge-sky">CSV · TSV · XLSX · JSON</span>
+            </div>
+            <div id="dropzone" class="dropzone">
+              <div style="font-weight:600;margin-bottom:4px;">Drop multiple dataset files here or click to browse</div>
+              <div class="muted small">Upload cohorts, waves, clinics, or experiments to analyze together</div>
+              <input id="fileInput" type="file" multiple accept=".csv,.tsv,.xlsx,.xlsm,.json" style="display:none;" />
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h2 class="card-title">Quick-Start Multi-Dataset Scenarios</h2>
+              <span class="badge badge-violet">Built-in</span>
+            </div>
+            <div id="demoScenariosList" class="stack" style="gap:10px;"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2 class="card-title">Loaded Datasets (<span id="datasetCount">0</span>)</h2>
+            <div class="toolbar-group">
+              <button id="btnGoToModelingFromDs" class="btn" disabled>Jump to Stage 4: Causal Super Learner →</button>
+              <button id="btnGoToDiscovery" class="btn btn-primary" disabled>Continue to Stage 2: Multi-Machine Discovery →</button>
+            </div>
+          </div>
+          <div id="datasetsList" class="grid-3"></div>
+        </div>
+
+        <div class="card" id="alignmentCard" style="display:none;">
+          <div class="card-header">
+            <h2 class="card-title">Cross-Dataset Schema Alignment &amp; Drift</h2>
+            <span id="alignmentSummaryBadge" class="badge"></span>
+          </div>
+          <div id="alignmentContent"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- STAGE 2: MULTI-MACHINE DISCOVERY -->
+    <section id="stage-discovery" class="stage-panel">
+      <div class="stack">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">Select Discovery Machines</h2>
+              <div class="muted small">Each machine inspects the aligned dataset series from a distinct mathematical lens and votes on the initial framework (v1).</div>
+            </div>
+            <div class="control-group">
+              <label class="small muted" style="display:flex;align-items:center;gap:5px;cursor:pointer;">
+                <input type="checkbox" id="chkDiscoverLLM" />
+                Refine construct names with LLM
+              </label>
+              <button id="btnRunDiscovery" class="btn btn-primary">Run Discovery Machines</button>
+            </div>
+          </div>
+
+          <div id="machinesGrid" class="grid-3"></div>
+        </div>
+
+        <div id="discoveryResultsCard" class="card" style="display:none;">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">Multi-Machine Discovery Report</h2>
+              <div id="discoveryMetaLine" class="muted small"></div>
+            </div>
+            <button id="btnOpenInStudio" class="btn btn-emerald">Open Initial Framework in Stage 3 Studio →</button>
+          </div>
+          <div id="discoveryResultsBody" class="stack"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- STAGE 3: COLLABORATIVE FRAMEWORK STUDIO -->
+    <section id="stage-studio" class="stage-panel">
+      <div class="studio-layout">
+        <div class="card canvas-card">
+          <div class="studio-toolbar">
+            <div class="toolbar-group">
+              <button id="toolSelect" class="btn btn-sm active" title="Select and move constructs">Select</button>
+              <button id="toolConnect" class="btn btn-sm" title="Click source then target to connect">Connect Edge</button>
+              <button id="btnAddConstruct" class="btn btn-sm">+ Construct</button>
+              <button id="btnAutoLayout" class="btn btn-sm">Auto-Layout</button>
+              <button id="btnZoomOut" class="btn btn-sm">−</button>
+              <button id="btnZoomIn" class="btn btn-sm">+</button>
+              <button id="btnZoomFit" class="btn btn-sm">Fit</button>
+              <button id="btnToggleDiagOverlay" class="btn btn-sm" title="Overlay Stage 5 metrics &amp; missing links">Diag Overlay</button>
+            </div>
+            <div class="toolbar-group">
+              <button id="btnSaveDraft" class="btn btn-sm">Save Edits</button>
+              <button id="btnSaveSnapshot" class="btn btn-sm">Save New Version</button>
+              <button id="btnGoToModeling" class="btn btn-sm">Causal Super Learner (Stage 4) →</button>
+              <button id="btnRunEvaluation" class="btn btn-primary btn-sm">Run Diagnostics (Stage 5) →</button>
+            </div>
+          </div>
+
+          <div id="connectHintBanner" style="display:none;padding:6px 12px;background:rgba(56,189,248,0.16);border-bottom:1px solid var(--accent);font-size:12px;">
+            Connect Mode: <span id="connectHintText">Click a source construct, then click a target construct.</span>
+          </div>
+
+          <div class="svg-stage" id="svgStage">
+            <svg id="graphSvg"></svg>
+          </div>
+
+          <div class="graph-legend">
+            <span class="legend-item"><span class="legend-line" style="background:#38bdf8;"></span> Direct Causal</span>
+            <span class="legend-item"><span class="legend-line" style="background:#a78bfa;border-top:2px dashed #a78bfa;height:0;"></span> Moderates</span>
+            <span class="legend-item"><span class="legend-line" style="background:#22d3ee;border-top:2px dotted #22d3ee;height:0;"></span> Mediates</span>
+            <span class="legend-item"><span class="legend-line" style="background:#94a3b8;"></span> Correlates</span>
+            <span class="legend-item"><span class="legend-line" style="border-top:2px dashed #f43f5e;height:0;"></span> Missing Link (Diag)</span>
+          </div>
+        </div>
+
+        <div class="card inspector-card">
+          <div class="sidebar-tabs">
+            <button class="sidebar-tab active" data-side="inspector">Inspector</button>
+            <button class="sidebar-tab" data-side="copilot">Co-Pilot</button>
+            <button class="sidebar-tab" data-side="versions">Versions</button>
+          </div>
+
+          <div class="sidebar-body">
+            <div id="side-inspector"></div>
+            <div id="side-copilot" style="display:none;">
+              <div class="form-field">
+                <label>Ask Co-Pilot about your framework</label>
+                <textarea id="copilotPrompt" rows="3" placeholder="e.g., Should Workload also have a direct effect on Productivity, or are any items weak?"></textarea>
+              </div>
+              <button id="btnAskCopilot" class="btn btn-primary btn-sm" style="width:100%;margin-bottom:12px;">Get Critique &amp; Suggestions</button>
+              <div id="copilotOutput" class="small muted">Click "Get Critique &amp; Suggestions" to inspect missing controls, disconnected variables, or Stage 5 insights.</div>
+            </div>
+            <div id="side-versions" style="display:none;"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- STAGE 4: CAUSAL SUPER LEARNER & MODEL LAB -->
+    <section id="stage-modeling" class="stage-panel">
+      <div class="stack">
+        <!-- Panel 1: Variables, Types, Reference Levels & Causal DAG Backdoor -->
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">1. Response, Causal Exposure &amp; Predictor Variables (Quantitative / Qualitative + Reference Levels)</h2>
+              <div class="muted small">Configure quantitative or qualitative types and change reference levels for any categorical variable.</div>
+            </div>
+            <div class="toolbar-group">
+              <select id="slDatasetSelect" title="Dataset source for modeling"></select>
+              <select id="slModeSelect" title="Modeling mode">
+                <option value="causal_super_learner">Causal Super Learner (DAG Counterfactual / TMLE / DML)</option>
+                <option value="prediction">Prediction Super Learner</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="grid-2" style="margin-bottom:12px;">
+            <div class="finding-item" style="margin:0;">
+              <div class="finding-head">
+                <strong>Response Variable (Y)</strong>
+                <span class="badge badge-emerald">Outcome</span>
+              </div>
+              <div class="grid-3" style="grid-template-columns:1.3fr 1fr 1fr;gap:8px;margin-top:6px;">
+                <div class="form-field" style="margin:0;">
+                  <label>Column</label>
+                  <select id="slResponseSelect"></select>
+                </div>
+                <div class="form-field" style="margin:0;">
+                  <label>Type</label>
+                  <select id="slResponseType">
+                    <option value="quantitative">Quantitative</option>
+                    <option value="qualitative">Qualitative</option>
+                  </select>
+                </div>
+                <div class="form-field" id="slResponseRefWrap" style="margin:0;display:none;">
+                  <label>Reference Level</label>
+                  <select id="slResponseRefSelect"></select>
+                </div>
+              </div>
+            </div>
+
+            <div class="finding-item" id="slCausalFields" style="margin:0;">
+              <div class="finding-head">
+                <strong>Treatment / Causal Exposure (A)</strong>
+                <button id="btnAutoBackdoor" class="btn btn-sm">Auto-Select Backdoor Set from DAG</button>
+              </div>
+              <div class="grid-3" style="grid-template-columns:1.3fr 1fr 1fr;gap:8px;margin-top:6px;">
+                <div class="form-field" style="margin:0;">
+                  <label>Column</label>
+                  <select id="slTreatmentSelect"></select>
+                </div>
+                <div class="form-field" style="margin:0;">
+                  <label>Type</label>
+                  <select id="slTreatmentType">
+                    <option value="qualitative">Qualitative</option>
+                    <option value="quantitative">Quantitative</option>
+                  </select>
+                </div>
+                <div class="form-field" id="slTreatmentRefWrap" style="margin:0;">
+                  <label>Reference Level</label>
+                  <select id="slTreatmentRefSelect"></select>
+                </div>
+              </div>
+              <div id="slBackdoorBox" class="small muted" style="margin-top:8px;"></div>
+            </div>
+          </div>
+
+          <div class="finding-head" style="margin-bottom:6px;">
+            <strong class="small muted">Predictor / Confounder Variables (W)</strong>
+            <div class="toolbar-group">
+              <button id="btnSelectAllPreds" class="btn btn-sm">Select All</button>
+              <button id="btnClearPreds" class="btn btn-sm">Clear</button>
+            </div>
+          </div>
+          <div class="table-wrap" style="max-height:270px;overflow-y:auto;">
+            <table>
+              <thead>
+                <tr>
+                  <th style="width:44px;">Use</th>
+                  <th>Variable</th>
+                  <th>Variable Type</th>
+                  <th>Reference Level (for Qualitative)</th>
+                  <th>Missing Data</th>
+                  <th>Levels / Unique</th>
+                </tr>
+              </thead>
+              <tbody id="slPredictorsTableBody"></tbody>
+            </table>
+          </div>
+
+          <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:space-between;margin-top:12px;">
+            <span class="small muted">Pre-modeling check: Riley (2018) sample-size adequacy, natural prevalence (no SMOTE), &amp; Weberpals (2024) missingness diagnostics (ASMD, Missingness AUC, Outcome-p).</span>
+            <button id="btnRunModelingAudit" class="btn btn-sm">Run Missingness &amp; Sample-Size Audit</button>
+          </div>
+          <div id="slAuditCard" style="display:none;margin-top:10px;"></div>
+        </div>
+
+        <!-- Panel 2: Train/Test Split, Missing Data, Repeated Nested CV & Learner Library -->
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">2. Train/Test Split, Missing Data, Nested Cross-Validation &amp; Learner Library</h2>
+              <div class="muted small">Configurable Train/Test holdout split, outcome-free fold-isolated imputation, and Repeated Nested CV (Outer = R × K_out, Inner = K_in).</div>
+            </div>
+            <span class="cv-formula-pill" id="slCvBadge">Outer CV = 3 × 5 = 15 splits | Inner CV = 4 folds</span>
+          </div>
+
+          <!-- Train / Test Split Control -->
+          <div class="finding-item" style="margin-bottom:14px;border-color:rgba(56,189,248,0.4);">
+            <div class="finding-head">
+              <strong>Data Splitting — Train (Development) / Untouched Holdout Test (%)</strong>
+              <span class="badge badge-sky" id="slSplitBadge">80% Train (Dev Nested CV) / 20% Untouched Test</span>
+            </div>
+            <div style="display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin-top:8px;">
+              <div style="display:flex;align-items:center;gap:8px;flex:1;min-width:220px;">
+                <label class="small muted" for="slTrainRange" style="white-space:nowrap;">Train %:</label>
+                <input type="range" id="slTrainRange" min="50" max="100" step="5" value="80" style="flex:1;" />
+                <input type="number" id="slTrainPct" min="50" max="100" step="1" value="80" style="width:74px;" />
+              </div>
+              <div class="toolbar-group">
+                <button type="button" id="btnSplit8020" class="btn btn-sm">80 / 20</button>
+                <button type="button" id="btnSplit7030" class="btn btn-sm">70 / 30</button>
+                <button type="button" id="btnSplit100" class="btn btn-sm">100 / 0 (Full Nested CV)</button>
+              </div>
+            </div>
+            <div class="small muted" style="margin-top:6px;">
+              Stratified split preserves natural outcome prevalence (no automatic SMOTE). Repeated Nested CV runs strictly on the Train (Development) set; the locked Super Learner is then evaluated once on the untouched Holdout Test set with 95% bootstrap CIs. Set Train = 100% to use full-sample Repeated Nested CV.
+            </div>
+          </div>
+
+          <div class="grid-2" style="margin-bottom:14px;">
+            <div class="finding-item" style="margin:0;">
+              <div class="finding-head">
+                <strong>Missing Data Management (Outcome-Free &amp; Fold-Isolated)</strong>
+                <span class="badge badge-sky" id="slKnnMissingInfo">Fold-isolated</span>
+              </div>
+              <div class="form-field" style="margin:6px 0 8px;">
+                <label>Imputation Method</label>
+                <select id="slImputeMethod">
+                  <option value="knn_gower" selected>Gower k-NN (Mixed-Type Recommended Default)</option>
+                  <option value="mice_chained">MICE Chained Equations (Outcome-Free)</option>
+                  <option value="rf_impute">Random Forest (missForestPredict-style)</option>
+                  <option value="median_mode">Median / Mode (Simple Benchmark)</option>
+                  <option value="knn_euclidean">Euclidean k-NN</option>
+                </select>
+              </div>
+              <div class="grid-2" id="slKnnParamsWrap" style="grid-template-columns:1fr 1fr;gap:10px;margin-bottom:8px;">
+                <div class="form-field" style="margin:0;">
+                  <label>Neighbors (k)</label>
+                  <input type="number" id="slKnnK" min="1" max="50" value="5" />
+                </div>
+                <div class="form-field" style="margin:0;">
+                  <label>Neighbor Weighting</label>
+                  <select id="slKnnWeights">
+                    <option value="distance">Inverse Distance</option>
+                    <option value="uniform">Uniform</option>
+                  </select>
+                </div>
+              </div>
+              <label class="small" style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+                <input type="checkbox" id="slAddMissInd" />
+                <span>Add binary missingness indicators (<code>is_missing_*</code>) — optional sensitivity check</span>
+              </label>
+            </div>
+
+            <div class="finding-item" style="margin:0;">
+              <div class="finding-head">
+                <strong>Validation Structure &amp; Proper Scoring</strong>
+                <span class="badge badge-violet">Nested CV</span>
+              </div>
+              <div class="grid-3" style="grid-template-columns:1fr 1fr 1fr;gap:8px;margin-top:6px;">
+                <div class="form-field" style="margin:0;">
+                  <label>Repeats (R)</label>
+                  <input type="number" id="slRepeats" min="1" max="20" value="3" />
+                </div>
+                <div class="form-field" style="margin:0;">
+                  <label>Outer Folds (K_out)</label>
+                  <input type="number" id="slOuterFolds" min="2" max="20" value="5" />
+                </div>
+                <div class="form-field" style="margin:0;">
+                  <label>Inner Folds (K_in)</label>
+                  <input type="number" id="slInnerFolds" min="2" max="20" value="4" />
+                </div>
+              </div>
+              <div class="grid-2" style="grid-template-columns:1.3fr 1fr;gap:8px;margin-top:8px;">
+                <div class="form-field" style="margin:0;">
+                  <label>Meta-Learner Loss (Binary/Qual)</label>
+                  <select id="slMetaLoss">
+                    <option value="log_loss" selected>Log-Loss (Cross-Entropy — Recommended)</option>
+                    <option value="brier">Brier Score (Quadratic)</option>
+                  </select>
+                </div>
+                <div class="form-field" style="margin:0;">
+                  <label>Decision Threshold (p_t)</label>
+                  <input type="number" id="slDecisionThresh" min="0.05" max="0.95" step="0.05" value="0.20" />
+                </div>
+              </div>
+              <label class="small" style="display:flex;align-items:center;gap:6px;cursor:pointer;margin-top:8px;">
+                <input type="checkbox" id="slRecalibrate" />
+                <span>Apply inner-fold Platt logistic recalibration (binary outcomes)</span>
+              </label>
+            </div>
+          </div>
+
+          <div class="finding-head" style="margin-bottom:6px;">
+            <div>
+              <strong>Built-in Default Learners (All 8 Ready Out-of-the-Box — No Installation Required)</strong>
+              <span class="muted small" style="margin-left:6px;">Prevalence · Logistic/Linear · Ridge · Lasso · Elastic Net · GAM · Random Forest · XGBoost</span>
+            </div>
+          </div>
+          <div id="slNativeLearnersGrid" class="grid-3" style="margin-bottom:12px;"></div>
+
+          <details style="margin-bottom:14px;">
+            <summary class="small" style="cursor:pointer;font-weight:600;color:var(--text-muted);margin-bottom:8px;">
+              Optional External R Package Learners (Advanced)
+            </summary>
+            <div class="finding-head" style="margin:8px 0 6px;">
+              <span class="muted small">Requires Rscript and CRAN packages installed via the R Package Console.</span>
+              <button id="btnOpenRConsoleFromStage4" class="btn btn-sm">Open R Package Console</button>
+            </div>
+            <div id="slRLearnersGrid" class="grid-3"></div>
+          </details>
+
+          <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:flex-end;">
+            <input type="text" id="slModelName" placeholder="Optional model run name (e.g., Causal SL Full Cohort)" style="min-width:280px;" />
+            <button id="btnRunModeling" class="btn btn-emerald">Run Causal Super Learner &amp; Save Model</button>
+          </div>
+        </div>
+
+        <!-- Panel 3: Active Model Run Results -->
+        <div id="slActiveResultsCard" class="card" style="display:none;">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">3. Super Learner &amp; Causal Interpretation Results</h2>
+              <div id="slActiveMetaLine" class="muted small"></div>
+            </div>
+          </div>
+          <div class="stack">
+            <div id="slHoldoutResultsBox"></div>
+            <div id="slCausalResultsBox"></div>
+            <div id="slLearnersResultsBox"></div>
+            <div id="slClinicalEvalBox"></div>
+            <div id="slGroupedImpBox"></div>
+            <div id="slGlmCoefsBox"></div>
+          </div>
+        </div>
+
+        <!-- Panel 4: Saved Models Registry, Compare & Combine Studio -->
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">4. Saved Models Registry — Compare &amp; Combine Models</h2>
+              <div class="muted small">Check 2 or more saved models below to compare outer-CV performance or combine them into a meta-ensemble.</div>
+            </div>
+            <button id="btnCompareModels" class="btn btn-primary btn-sm" disabled>Compare Selected Models</button>
+          </div>
+
+          <div id="savedModelsList" class="stack" style="gap:8px;margin-bottom:12px;"></div>
+
+          <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;justify-content:flex-end;border-top:1px solid var(--border);padding-top:12px;">
+            <select id="combineMethodSelect">
+              <option value="super_learner_optimal">Combine via Optimal Super Learner Convex Weights</option>
+              <option value="equal_weight">Combine via Equal Averaging</option>
+              <option value="inverse_loss">Combine via Inverse-Loss Weighting</option>
+            </select>
+            <input type="text" id="combineModelName" placeholder="Combined ensemble name (optional)" style="min-width:230px;" />
+            <button id="btnCombineModels" class="btn btn-emerald btn-sm" disabled>Combine Selected Models &amp; Save</button>
+          </div>
+
+          <div id="modelCompareBox" style="margin-top:12px;display:none;"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- STAGE 5: EVALUATION, DIAGNOSTICS & FIX STUDIO -->
+    <section id="stage-evaluation" class="stage-panel">
+      <div class="stack">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2 class="card-title">Framework Evaluation &amp; Diagnostic Report (<span id="evalVersionTag">—</span>)</h2>
+              <div id="versionProgressionStrip" class="chips" style="margin-top:6px;"></div>
+            </div>
+            <div class="toolbar-group">
+              <button id="btnBackToStudio" class="btn btn-sm">← Edit in Stage 3</button>
+              <button id="btnExportMd" class="btn btn-sm">Export Markdown</button>
+              <button id="btnExportJson" class="btn btn-sm">Export JSON</button>
+              <button id="btnReRunEval" class="btn btn-primary btn-sm">Re-Run Analysis</button>
+            </div>
+          </div>
+
+          <div id="evalEmptyNotice" class="muted" style="padding:14px 0;">
+            Run Stage 5 framework analysis from Stage 3 Studio or click <strong>Re-Run Analysis</strong> to evaluate the active conceptual framework.
+          </div>
+
+          <div id="evalScorecardArea" style="display:none;" class="scorecard-grid">
+            <div class="gauge-box">
+              <svg width="136" height="136" viewBox="0 0 136 136">
+                <circle cx="68" cy="68" r="54" fill="none" stroke="#1d2945" stroke-width="11" />
+                <circle id="gaugeArc" cx="68" cy="68" r="54" fill="none" stroke="#10b981" stroke-width="11"
+                        stroke-linecap="round" stroke-dasharray="339.29" stroke-dashoffset="339.29"
+                        transform="rotate(-90 68 68)" />
+                <text id="gaugeScoreText" x="68" y="68" text-anchor="middle" dominant-baseline="central"
+                      fill="#e8eefc" font-size="28" font-weight="800">0</text>
+                <text x="68" y="92" text-anchor="middle" fill="#98a8cc" font-size="11">/ 100</text>
+              </svg>
+              <div style="font-weight:700;margin-top:4px;">Usefulness Score</div>
+              <div id="gaugeGradeText" class="small muted"></div>
+            </div>
+            <div id="subscoresGrid" class="subscore-list"></div>
+          </div>
+        </div>
+
+        <div id="evalDiagnosticsBlock" style="display:none;" class="stack">
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-header">
+                <h3 class="card-title">Strengths (<span id="strengthsCount">0</span>)</h3>
+                <span class="badge badge-emerald">Empirically Confirmed</span>
+              </div>
+              <div id="strengthsList"></div>
+            </div>
+
+            <div class="card">
+              <div class="card-header">
+                <h3 class="card-title">Weaknesses (<span id="weaknessesCount">0</span>)</h3>
+                <span class="badge badge-rose">Gaps &amp; Noise</span>
+              </div>
+              <div id="weaknessesList"></div>
+            </div>
+          </div>
+
+          <!-- GUIDED FIX STUDIO -->
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <h3 class="card-title">Guided Fix Studio — Repair Weaknesses or Remove Them</h3>
+                <div class="muted small">Select diagnostic repairs below to automatically create an improved framework version (vN+1) and re-evaluate it.</div>
+              </div>
+              <div class="toolbar-group">
+                <button id="btnSelectRecFixes" class="btn btn-sm">Select Recommended</button>
+                <button id="btnSelectAllFixes" class="btn btn-sm">Select All</button>
+                <button id="btnClearFixes" class="btn btn-sm">Clear</button>
+              </div>
+            </div>
+            <div id="fixesList"></div>
+            <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:flex-end;margin-top:10px;">
+              <input id="newFixVersionLabel" type="text" placeholder="Optional version label (e.g., Pruned &amp; Moderated)" style="min-width:260px;" />
+              <button id="btnApplyFixes" class="btn btn-emerald">Apply Selected Fixes → Create New Version &amp; Re-Analyze</button>
+            </div>
+          </div>
+
+          <!-- DEEP-DIVE EVIDENCE TABS -->
+          <div class="card">
+            <div class="card-header">
+              <h3 class="card-title">Multi-Engine Statistical &amp; ML Evidence</h3>
+            </div>
+            <div class="evidence-tabs" id="evidenceTabs">
+              <button class="ev-tab active" data-ev="structural">Structural &amp; SEM Fit</button>
+              <button class="ev-tab" data-ev="measurement">Measurement Validity</button>
+              <button class="ev-tab" data-ev="causal">Causal d-Separation</button>
+              <button class="ev-tab" data-ev="predictive">Predictive &amp; Nonlinearity</button>
+              <button class="ev-tab" data-ev="medmod">Mediation &amp; Moderation</button>
+              <button class="ev-tab" data-ev="cross">Cross-Dataset Robustness</button>
+            </div>
+            <div id="evidenceBody"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- MODALS -->
+  <div id="modalBackdrop" class="modal-backdrop">
+    <div class="modal" id="modalContent"></div>
+  </div>
+
+  <div id="toastStack" class="toast-stack"></div>
+
+  <script type="module" src="/static/js/app.js"></script>
+</body>
+</html>
