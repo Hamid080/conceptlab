@@ -26,7 +26,11 @@ from backend.engines.super_learner import (
     combine_saved_models,
     compare_saved_models,
     compute_backdoor_guidance,
+    export_model_csv,
+    generate_tripod_methods_paragraph,
+    optimize_super_learner_weights_audited,
     run_repeated_nested_super_learner,
+    score_external_dataframe,
 )
 from backend.models import Construct, Edge, FrameworkVersion
 from backend.r_runtime import find_rscript, get_r_status, run_r_package_code
@@ -407,6 +411,102 @@ class TestCausalSuperLearnerAndR(unittest.TestCase):
         self.assertEqual(len(res["grouped_importance"]), 4)
         self.assertEqual(res["grouped_importance"][0]["source"], "holdout_test")
 
+    def test_v30_kkt_optimizer_group_time_splits_and_bundle_scoring(self) -> None:
+        # 1. Textbook Ch. 5 & 16 optimizer self-check: interior [0.5, 0.5], boundary [1, 0], duplicate columns
+        p_a = np.column_stack([1 - np.array([0.1, 0.9, 0.6, 0.4]), np.array([0.1, 0.9, 0.6, 0.4])])
+        p_b = np.column_stack([1 - np.array([0.6, 0.4, 0.1, 0.9]), np.array([0.6, 0.4, 0.1, 0.9])])
+        y_4 = np.array([0, 1, 0, 1])
+        w_int, gap_int, ok_int = optimize_super_learner_weights_audited([p_a, p_b], y_4, "qualitative", meta_loss="log_loss")
+        self.assertTrue(ok_int)
+        self.assertLessEqual(gap_int, 1e-6)
+        np.testing.assert_allclose(w_int, [0.5, 0.5], atol=1e-4)
+
+        w_brier, gap_brier, ok_brier = optimize_super_learner_weights_audited([p_a, p_b], y_4, "qualitative", meta_loss="brier")
+        self.assertTrue(ok_brier)
+        self.assertLessEqual(gap_brier, 1e-6)
+        np.testing.assert_allclose(w_brier, [0.5, 0.5], atol=1e-4)
+
+        b1 = np.column_stack([1 - np.array([0.1, 0.9]), np.array([0.1, 0.9])])
+        b2 = np.column_stack([1 - np.array([0.4, 0.6]), np.array([0.4, 0.6])])
+        w_bnd, gap_bnd, ok_bnd = optimize_super_learner_weights_audited([b1, b2], np.array([0, 1]), "qualitative")
+        self.assertTrue(ok_bnd)
+        self.assertLessEqual(gap_bnd, 1e-6)
+        np.testing.assert_allclose(w_bnd, [1.0, 0.0], atol=1e-5)
+
+        # 2. Deployment-safe median_missing_category imputer + unseen category test
+        df_sub = self.df.head(240).copy()
+        df_sub["cluster_id"] = np.repeat(np.arange(24), 10)
+        df_sub["time_idx"] = np.arange(len(df_sub))
+        specs = [
+            {"name": "treatment_arm", "var_type": "qualitative", "ref_level": "standard_care"},
+            {"name": "comorbidity_level", "var_type": "qualitative", "ref_level": "low"},
+            {"name": "baseline_severity", "var_type": "quantitative"},
+            {"name": "age_years", "var_type": "quantitative"},
+        ]
+
+        # 3. Grouped K-Fold CV + full-dev bundle + paired bootstrap + external scoring with unseen category & missing value
+        res_grp = run_repeated_nested_super_learner(
+            df_sub,
+            {
+                "name": "v3.0 Grouped CV Binary SL",
+                "mode": "prediction",
+                "response_var": "remission_status",
+                "response_type": "qualitative",
+                "response_ref_level": "no_remission",
+                "predictor_specs": specs,
+                "split_strategy": "group",
+                "group_col": "cluster_id",
+                "test_split_pct": 25.0,
+                "imputation_method": "median_missing_category",
+                "n_repeats": 1,
+                "n_outer_folds": 3,
+                "n_inner_folds": 3,
+                "learners": ["prevalence", "glm", "ridge", "random_forest"],
+            },
+        )
+        self.assertTrue(res_grp["audit_report"]["all_kkt_audits_ok"])
+        self.assertTrue(res_grp["audit_report"]["coverage_audit_ok"])
+        self.assertLessEqual(res_grp["audit_report"]["max_outer_kkt_gap"], 1e-5)
+        self.assertIn("final_dev_weights", res_grp)
+        self.assertIn("discrete_sl_metrics", res_grp)
+        self.assertTrue(res_grp["has_deployable_bundle"])
+        self.assertGreater(len(res_grp["holdout_results"]["paired_bootstrap_ci"]), 0)
+
+        # Score external DataFrame containing an unseen category and a missing numeric value
+        bundle = res_grp["_serializable_bundle"]
+        df_ext = self.df.iloc[240:300].copy()
+        df_ext.loc[df_ext.index[0], "treatment_arm"] = "brand_new_unseen_arm"
+        df_ext.loc[df_ext.index[1], "baseline_severity"] = np.nan
+        scored = score_external_dataframe(bundle, df_ext)
+        self.assertEqual(scored["n_rows_scored"], 60)
+        self.assertTrue(scored["has_ground_truth_validation"])
+        self.assertGreater(scored["external_validation"]["metrics"]["auc"], 0.60)
+
+        # 4. Chronological Forward-Chaining Time Split with gap=2
+        res_time = run_repeated_nested_super_learner(
+            df_sub,
+            {
+                "name": "v3.0 Time Split SL",
+                "mode": "prediction",
+                "response_var": "recovery_score",
+                "response_type": "quantitative",
+                "predictor_specs": specs,
+                "split_strategy": "time",
+                "time_col": "time_idx",
+                "time_gap": 2,
+                "test_split_pct": 20.0,
+                "imputation_method": "median_missing_category",
+                "n_repeats": 1,
+                "n_outer_folds": 3,
+                "n_inner_folds": 3,
+                "learners": ["prevalence", "ridge"],
+            },
+        )
+        self.assertEqual(res_time["cv_config"]["split_strategy"], "time")
+        self.assertTrue(res_time["audit_report"]["all_kkt_audits_ok"])
+        self.assertIn("TRIPOD+AI", generate_tripod_methods_paragraph(res_time))
+        self.assertIn("kkt_gap", export_model_csv(res_time, kind="weights"))
+
     def test_frontend_ids_and_live_http_stage4_api(self) -> None:
         # Static DOM ID consistency check
         html = (ROOT_DIR / "frontend" / "index.html").read_text(encoding="utf-8")
@@ -514,6 +614,27 @@ class TestCausalSuperLearnerAndR(unittest.TestCase):
                 _, run1 = _req(f"/api/projects/{pid}/modeling/run", "POST", run_payload)
                 self.assertTrue(run1["model_run"]["split_config"]["has_holdout"])
                 self.assertIsNotNone(run1["model_run"]["holdout_results"])
+                self.assertTrue(run1["model_run"]["has_deployable_bundle"])
+                m1_id = run1["model_run"]["id"]
+
+                # Test v3.0 export endpoints (weights CSV & TRIPOD+AI methods) + external JSON scoring
+                with urllib.request.urlopen(f"{base_url}/api/projects/{pid}/models/{m1_id}/export?kind=weights", timeout=15) as r_exp:
+                    self.assertEqual(r_exp.status, 200)
+                    self.assertIn("kkt_gap", r_exp.read().decode("utf-8"))
+                with urllib.request.urlopen(f"{base_url}/api/projects/{pid}/models/{m1_id}/export?kind=methods", timeout=15) as r_md:
+                    self.assertEqual(r_md.status, 200)
+                    self.assertIn("TRIPOD+AI", r_md.read().decode("utf-8"))
+                _, sc_r = _req(
+                    f"/api/projects/{pid}/models/{m1_id}/score",
+                    "POST",
+                    {
+                        "rows": [
+                            {"treatment_arm": "standard_care", "baseline_severity": 55.0, "age_years": 48.0},
+                            {"treatment_arm": "unseen_arm", "baseline_severity": None, "age_years": 62.0},
+                        ]
+                    },
+                )
+                self.assertEqual(sc_r["scoring_result"]["n_rows_scored"], 2)
                 _, run2 = _req(
                     f"/api/projects/{pid}/modeling/run",
                     "POST",

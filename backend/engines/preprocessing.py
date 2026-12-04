@@ -319,7 +319,8 @@ class FoldPreprocessor:
             imputation_method = "knn_gower"
         self.imputation_method = (
             imputation_method
-            if imputation_method in {"knn_gower", "knn_euclidean", "mice_chained", "rf_impute", "median_mode"}
+            if imputation_method
+            in {"knn_gower", "knn_euclidean", "mice_chained", "rf_impute", "median_mode", "median_missing_category"}
             else "knn_gower"
         )
         self.add_missing_indicators = bool(add_missing_indicators)
@@ -486,7 +487,7 @@ class FoldPreprocessor:
                 self._train_quant[col] = arr
                 self.feature_names.append(col)
                 self.feature_to_source_var.append(col)
-                if self.add_missing_indicators and np.any(~np.isfinite(arr)):
+                if (self.add_missing_indicators or self.imputation_method == "median_missing_category") and np.any(~np.isfinite(arr)):
                     self.missing_indicator_cols.append(col)
             else:
                 raw = np.array(
@@ -496,6 +497,9 @@ class FoldPreprocessor:
                 )
                 non_empty = [str(v) for v in raw if v != ""]
                 uniq = sorted(set(non_empty))
+                has_miss_qual = bool(np.any(raw == ""))
+                if self.imputation_method == "median_missing_category" and has_miss_qual and "__MISSING__" not in uniq:
+                    uniq.append("__MISSING__")
                 ref = spec.get("ref_level")
                 if not uniq:
                     uniq = [str(ref or "missing")]
@@ -503,7 +507,10 @@ class FoldPreprocessor:
                     levels = [str(ref)] + [u for u in uniq if u != str(ref)]
                 else:
                     levels = uniq
-                mode_val = max(set(non_empty), key=non_empty.count) if non_empty else levels[0]
+                if self.imputation_method == "median_missing_category" and has_miss_qual:
+                    mode_val = "__MISSING__"
+                else:
+                    mode_val = max(set(non_empty), key=non_empty.count) if non_empty else levels[0]
                 self.qual_levels[col] = levels
                 self.qual_modes[col] = mode_val
                 self._train_qual[col] = raw
@@ -511,7 +518,7 @@ class FoldPreprocessor:
                 for lvl in levels[1:]:
                     self.feature_names.append(f"{col}[{lvl} vs {ref_used}]")
                     self.feature_to_source_var.append(col)
-                if self.add_missing_indicators and np.any(raw == ""):
+                if self.add_missing_indicators and has_miss_qual and self.imputation_method != "median_missing_category":
                     self.missing_indicator_cols.append(col)
 
         for mcol in self.missing_indicator_cols:

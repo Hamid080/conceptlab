@@ -25,14 +25,17 @@ from .engines.diagnostics import (
 )
 from .engines.discovery import ALL_MACHINES, run_discovery
 from .engines.evaluator import evaluate_framework
-from .engines.learners import NATIVE_LEARNER_CATALOG
+from .engines.learners import NATIVE_LEARNER_CATALOG, get_python_backend_info
 from .engines.preprocessing import audit_missingness_and_sample_size, summarize_columns_for_modeling
 from .engines.stats_utils import assign_layered_positions, check_dag_acyclic
 from .engines.super_learner import (
     combine_saved_models,
     compare_saved_models,
     compute_backdoor_guidance,
+    export_model_csv,
+    generate_tripod_methods_paragraph,
     run_repeated_nested_super_learner,
+    score_external_dataframe,
 )
 from .models import (
     Construct,
@@ -668,6 +671,7 @@ async def modeling_schema_endpoint(request: Request) -> Response:
             "n_cols": int(df.shape[1]),
             "columns": cols,
             "native_learners": list(NATIVE_LEARNER_CATALOG.values()),
+            "python_engine": get_python_backend_info(),
             "r_status": r_status,
         }
     )
@@ -758,10 +762,13 @@ async def modeling_run_endpoint(request: Request) -> Response:
     except Exception as exc:
         return json_error(f"Modeling run failed: {exc}", 400)
 
+    bundle = run_res.pop("_serializable_bundle", None)
     save_model = bool(body.get("save_model", True))
     if save_model:
         proj.saved_models[run_res["id"]] = run_res
         store.save_project(proj)
+        if bundle is not None:
+            store.save_model_bundle(pid, run_res["id"], bundle)
 
     return json_response({"model_run": run_res, "project": proj.to_public_dict()})
 
@@ -785,8 +792,71 @@ async def delete_saved_model_endpoint(request: Request) -> Response:
     if mid not in proj.saved_models:
         return json_error("Saved model not found.", 404)
     proj.saved_models.pop(mid)
+    store.delete_model_bundle(pid, mid)
     store.save_project(proj)
     return json_response({"deleted": True, "model_id": mid, "project": proj.to_public_dict()})
+
+
+async def export_saved_model_endpoint(request: Request) -> Response:
+    store = get_store()
+    pid = request.path_params["project_id"]
+    mid = request.path_params["model_id"]
+    proj = store.get_project(pid)
+    if not proj:
+        return json_error("Project not found.", 404)
+    mdl = proj.saved_models.get(mid)
+    if not mdl:
+        return json_error("Saved model not found.", 404)
+    kind = request.query_params.get("kind", "predictions").lower()
+    if kind == "methods":
+        md = generate_tripod_methods_paragraph(mdl)
+        return Response(
+            content=md,
+            media_type="text/markdown; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{mid}_tripod_methods.md"'},
+        )
+    csv_txt = export_model_csv(mdl, kind=kind)
+    return Response(
+        content=csv_txt,
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{mid}_{kind}.csv"'},
+    )
+
+
+async def score_saved_model_endpoint(request: Request) -> Response:
+    store = get_store()
+    pid = request.path_params["project_id"]
+    mid = request.path_params["model_id"]
+    proj = store.get_project(pid)
+    if not proj:
+        return json_error("Project not found.", 404)
+    if mid not in proj.saved_models:
+        return json_error("Saved model not found.", 404)
+    try:
+        bundle = store.load_model_bundle(pid, mid)
+    except FileNotFoundError as exc:
+        return json_error(str(exc), 400)
+
+    ctype = request.headers.get("content-type", "")
+    try:
+        if "multipart/form-data" in ctype:
+            form = await request.form()
+            up = form.get("file")
+            if up is None:
+                return json_error("Upload a CSV/TSV/XLSX/JSON file under form field 'file'.", 400)
+            raw = await up.read()
+            df_ext = parse_uploaded_file(up.filename or "external.csv", raw)
+        else:
+            body = await request.json()
+            rows = body.get("rows")
+            if not rows:
+                return json_error("Provide 'rows' JSON array or upload a file.", 400)
+            df_ext = pd.DataFrame(rows)
+        scored = score_external_dataframe(bundle, df_ext)
+    except Exception as exc:
+        return json_error(f"External scoring failed: {exc}", 400)
+
+    return json_response({"scoring_result": scored})
 
 
 async def compare_saved_models_endpoint(request: Request) -> Response:
@@ -859,6 +929,8 @@ routes = [
     Route("/api/projects/{project_id}/models", list_saved_models_endpoint, methods=["GET"]),
     Route("/api/projects/{project_id}/models/compare", compare_saved_models_endpoint, methods=["POST"]),
     Route("/api/projects/{project_id}/models/combine", combine_saved_models_endpoint, methods=["POST"]),
+    Route("/api/projects/{project_id}/models/{model_id}/export", export_saved_model_endpoint, methods=["GET"]),
+    Route("/api/projects/{project_id}/models/{model_id}/score", score_saved_model_endpoint, methods=["POST"]),
     Route("/api/projects/{project_id}/models/{model_id}", delete_saved_model_endpoint, methods=["DELETE"]),
     Mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static"),
 ]

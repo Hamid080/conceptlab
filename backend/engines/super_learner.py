@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import csv
+import io
 from typing import Any, Optional
 
 import networkx as nx
@@ -13,11 +15,15 @@ from ..models import FrameworkVersion, new_id, sanitize_json
 from .learners import (
     NATIVE_LEARNER_CATALOG,
     fit_and_predict_learner,
+    fit_learner_model,
     get_learner_display_name,
     get_learner_grid,
+    get_python_backend_info,
 )
 from .preprocessing import FoldPreprocessor, audit_missingness_and_sample_size, encode_response
 from .stats_utils import build_causal_nx_graph, ols_regression
+
+PROB_EPS = 1e-6
 
 
 def compute_backdoor_guidance(
@@ -148,31 +154,31 @@ def _sigmoid(z: np.ndarray) -> np.ndarray:
     return 1.0 / (1.0 + np.exp(-np.clip(z, -20.0, 20.0)))
 
 
-def _fit_calibration_intercept_slope(y_bin: np.ndarray, p1: np.ndarray) -> tuple[float, float]:
-    """Compute Van Calster (2025) logistic calibration intercept (offset=lp) and slope."""
+def _fit_calibration_intercept_slope(y_bin: np.ndarray, p1: np.ndarray) -> tuple[float, Optional[float]]:
+    """Compute Van Calster (2025) logistic calibration intercept (offset=lp) and slope (None if constant)."""
     y = np.asarray(y_bin, dtype=float)
     lp = _logit(p1)
-    if len(y) < 4 or np.std(y) < 1e-9 or np.std(lp) < 1e-9:
-        return 0.0, 1.0
+    if len(y) < 4 or np.std(y) < 1e-9:
+        return 0.0, None
+    if float(np.ptp(lp)) < 1e-10:
+        prev = float(np.clip(np.mean(y), PROB_EPS, 1.0 - PROB_EPS))
+        return float(np.log(prev / (1.0 - prev)) - lp[0]), None
 
     # Calibration intercept: Y ~ a + 1 * lp
     def _nll_int(arr: np.ndarray) -> float:
-        p = _sigmoid(arr[0] + lp)
-        return float(-np.mean(y * np.log(p + 1e-9) + (1.0 - y) * np.log(1.0 - p + 1e-9)) + 1e-5 * arr[0] ** 2)
+        eta = np.clip(arr[0] + lp, -20.0, 20.0)
+        return float(np.mean(np.logaddexp(0.0, eta) - y * eta) + 1e-6 * arr[0] ** 2)
 
     res_int = optimize.minimize(_nll_int, np.array([0.0]), method="BFGS")
     cal_intercept = float(np.clip(res_int.x[0], -10.0, 10.0))
 
     # Calibration slope: Y ~ a0 + b * lp
     def _nll_slope(arr: np.ndarray) -> float:
-        p = _sigmoid(arr[0] + arr[1] * lp)
-        return float(
-            -np.mean(y * np.log(p + 1e-9) + (1.0 - y) * np.log(1.0 - p + 1e-9))
-            + 1e-5 * (arr[0] ** 2 + (arr[1] - 1.0) ** 2)
-        )
+        eta = np.clip(arr[0] + arr[1] * lp, -20.0, 20.0)
+        return float(np.mean(np.logaddexp(0.0, eta) - y * eta) + 1e-6 * (arr[0] ** 2 + (arr[1] - 1.0) ** 2))
 
     res_slope = optimize.minimize(_nll_slope, np.array([0.0, 1.0]), method="BFGS")
-    cal_slope = float(np.clip(res_slope.x[1], -5.0, 10.0))
+    cal_slope = float(np.clip(res_slope.x[1], -5.0, 10.0)) if res_slope.success else None
     return cal_intercept, cal_slope
 
 
@@ -312,7 +318,7 @@ def compute_clinical_evaluation(
         "brier": round(brier_bin, 5),
         "scaled_brier": round(scaled_brier, 5),
         "calibration_intercept": round(cal_int, 4),
-        "calibration_slope": round(cal_slope, 4),
+        "calibration_slope": round(cal_slope, 4) if cal_slope is not None else None,
         "calibration_bins": cal_bins,
         "threshold_table": threshold_table,
         "dca_curve": dca_curve,
@@ -353,18 +359,96 @@ def _bootstrap_holdout_ci(
     return out
 
 
+def _bootstrap_paired_comparison(
+    y_true: np.ndarray,
+    sl_pred: np.ndarray,
+    comp_preds: dict[str, np.ndarray],
+    task_type: str,
+    n_classes: int,
+    n_boot: int = 500,
+    seed: int = 42,
+) -> list[dict[str, Any]]:
+    """Paired participant bootstrap 95% CIs for (Super Learner - comparator) on a frozen test set (Ch. 19)."""
+    n = len(y_true)
+    if n < 10 or not comp_preds:
+        return []
+    rng = np.random.default_rng(seed + 1919)
+    primary_key = "rmse" if task_type == "quantitative" else "log_loss"
+
+    def _row_losses(pred: np.ndarray) -> np.ndarray:
+        if task_type == "quantitative":
+            return (np.asarray(y_true, dtype=float) - np.asarray(pred, dtype=float)) ** 2
+        yt = np.asarray(y_true, dtype=int)
+        p = np.clip(np.asarray(pred, dtype=float), PROB_EPS, 1.0 - PROB_EPS)
+        if p.ndim == 1:
+            p = np.column_stack([1.0 - p, p])
+        p = p / np.sum(p, axis=1, keepdims=True)
+        return -np.log(np.clip(p[np.arange(n), yt], PROB_EPS, 1.0))
+
+    sl_row_l = _row_losses(sl_pred)
+    results: list[dict[str, Any]] = []
+    boot_indices = rng.integers(0, n, size=(n_boot, n))
+
+    for cname, cpred in comp_preds.items():
+        c_row_l = _row_losses(cpred)
+        if task_type == "quantitative":
+            est = float(np.sqrt(np.mean(sl_row_l)) - np.sqrt(np.mean(c_row_l)))
+            diffs_boot = np.sqrt(np.mean(sl_row_l[boot_indices], axis=1)) - np.sqrt(np.mean(c_row_l[boot_indices], axis=1))
+        else:
+            row_diff = sl_row_l - c_row_l
+            est = float(np.mean(row_diff))
+            diffs_boot = np.mean(row_diff[boot_indices], axis=1)
+        lo, hi = float(np.quantile(diffs_boot, 0.025)), float(np.quantile(diffs_boot, 0.975))
+        results.append(
+            {
+                "comparator": cname,
+                "metric": primary_key,
+                "diff_sl_minus_comp": round(est, 5),
+                "ci_low": round(lo, 5),
+                "ci_high": round(hi, 5),
+                "draws": int(n_boot),
+                "sl_better": bool(hi < 0.0),
+            }
+        )
+    return results
+
+
 def _make_train_test_split(
     n: int,
     test_split_pct: float,
     seed: int,
     y: np.ndarray,
     task_type: str,
+    split_strategy: str = "stratified",
+    groups: Optional[np.ndarray] = None,
+    time_order: Optional[np.ndarray] = None,
+    time_gap: int = 0,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Stratified (qualitative) or random (quantitative) Train (Dev) / Untouched Holdout Test split."""
+    """Stratified, Grouped, or Chronological Train (Dev) / Untouched Holdout Test split."""
     frac = float(np.clip(test_split_pct, 0.0, 50.0)) / 100.0
     if frac <= 0.0:
         return np.arange(n, dtype=int), np.array([], dtype=int)
     rng = np.random.default_rng(seed + 9999)
+
+    if split_strategy == "time" and time_order is not None:
+        order = np.argsort(time_order, kind="mergesort")
+        n_te = max(1, int(round(n * frac)))
+        gap = max(0, int(time_gap))
+        cut = n - n_te
+        dev_pos = order[: max(0, cut - gap)]
+        test_pos = order[cut:]
+        return np.sort(dev_pos), np.sort(test_pos)
+
+    if split_strategy == "group" and groups is not None:
+        uniq_g = np.unique(groups)
+        rng.shuffle(uniq_g)
+        n_g_te = max(1, int(round(len(uniq_g) * frac)))
+        if n_g_te >= len(uniq_g):
+            n_g_te = max(0, len(uniq_g) - 1)
+        te_groups = set(uniq_g[:n_g_te].tolist())
+        te_mask = np.array([g in te_groups for g in groups], dtype=bool)
+        return np.where(~te_mask)[0].astype(int), np.where(te_mask)[0].astype(int)
+
     if task_type == "qualitative":
         y_int = np.asarray(y, dtype=int)
         dev_list: list[int] = []
@@ -458,6 +542,165 @@ def compute_metrics(
     }
 
 
+def _solve_simplex_convex(
+    objective: Any,
+    gradient: Any,
+    M: int,
+    w0: np.ndarray,
+    tol_gap: float = 1e-6,
+) -> tuple[np.ndarray, float, bool]:
+    """Solve convex simplex optimization with analytic gradient, vertex check & Frank-Wolfe polish."""
+    vertices = np.eye(M, dtype=float)
+    vertex_losses = np.array([float(objective(v)) for v in vertices], dtype=float)
+    best_v_idx = int(np.argmin(vertex_losses))
+    best_v_loss = float(vertex_losses[best_v_idx])
+
+    res = optimize.minimize(
+        objective,
+        w0,
+        jac=gradient,
+        method="SLSQP",
+        bounds=[(0.0, 1.0)] * M,
+        constraints={
+            "type": "eq",
+            "fun": lambda w: float(np.sum(w) - 1.0),
+            "jac": lambda w: np.ones(M, dtype=float),
+        },
+        options={"ftol": 1e-13, "maxiter": 500},
+    )
+
+    cand_w: Optional[np.ndarray] = None
+    if res.success and np.isfinite(res.x).all() and abs(float(np.sum(res.x)) - 1.0) <= 1e-6 and float(np.min(res.x)) >= -1e-6:
+        w = np.maximum(res.x, 0.0)
+        w = w / np.sum(w)
+        if float(objective(w)) <= best_v_loss + 1e-9:
+            cand_w = w
+
+    if cand_w is None:
+        cand_w = vertices[best_v_idx].copy()
+
+    g = np.asarray(gradient(cand_w), dtype=float)
+    gap = float(cand_w @ g - np.min(g))
+
+    # Deterministic Frank-Wolfe / pairwise simplex line-search polish if SLSQP stopped short of tol_gap
+    if gap > tol_gap:
+        w = cand_w.copy()
+        for _ in range(400):
+            g = np.asarray(gradient(w), dtype=float)
+            j_star = int(np.argmin(g))
+            gap = float(w @ g - g[j_star])
+            if gap <= tol_gap:
+                break
+            e_j = vertices[j_star]
+            d = e_j - w
+            # Backtracking Armijo line search on [0, 1]
+            f_cur = float(objective(w))
+            slope = float(g @ d)  # == -gap < 0
+            step = 1.0
+            improved = False
+            for _ls in range(25):
+                w_try = w + step * d
+                if float(objective(w_try)) <= f_cur + 1e-4 * step * slope:
+                    w = w_try
+                    improved = True
+                    break
+                step *= 0.5
+            if not improved:
+                break
+        w = np.maximum(w, 0.0)
+        w = w / np.sum(w)
+        if float(objective(w)) <= float(objective(cand_w)) + 1e-12:
+            cand_w = w
+        g = np.asarray(gradient(cand_w), dtype=float)
+        gap = float(max(0.0, cand_w @ g - np.min(g)))
+
+    # Final vertex dominance safeguard
+    if float(objective(cand_w)) > best_v_loss + 1e-9:
+        cand_w = vertices[best_v_idx].copy()
+        g = np.asarray(gradient(cand_w), dtype=float)
+        gap = float(max(0.0, cand_w @ g - np.min(g)))
+
+    audit_ok = bool(
+        np.isfinite(cand_w).all()
+        and abs(float(np.sum(cand_w)) - 1.0) <= 1e-8
+        and float(np.min(cand_w)) >= -1e-9
+        and float(objective(cand_w)) <= best_v_loss + 1e-8
+        and gap <= max(tol_gap * 10.0, 1e-5)
+    )
+    return cand_w, max(0.0, gap), audit_ok
+
+
+def optimize_super_learner_weights_audited(
+    oof_list: list[np.ndarray],
+    y: np.ndarray,
+    task_type: str,
+    meta_loss: str = "log_loss",
+) -> tuple[np.ndarray, float, bool]:
+    """Solve convex Super Learner weights with analytic gradients and KKT optimality gap certificate."""
+    M = len(oof_list)
+    if M == 0:
+        return np.array([], dtype=float), 0.0, True
+    if M == 1:
+        return np.array([1.0], dtype=float), 0.0, True
+
+    w0 = np.full(M, 1.0 / M, dtype=float)
+
+    if task_type == "quantitative":
+        Z = np.column_stack([np.asarray(p, dtype=float) for p in oof_list])
+        y_arr = np.asarray(y, dtype=float)
+        n = max(1, len(y_arr))
+
+        def _mse_loss(w: np.ndarray) -> float:
+            diff = Z @ w - y_arr
+            return float(np.mean(diff ** 2))
+
+        def _mse_grad(w: np.ndarray) -> np.ndarray:
+            return (2.0 / n) * (Z.T @ (Z @ w - y_arr))
+
+        return _solve_simplex_convex(_mse_loss, _mse_grad, M, w0)
+
+    # Qualitative: pre-clip candidate probabilities for exact objective/prediction alignment
+    y_int = np.asarray(y, dtype=int)
+    n = max(1, len(y_int))
+
+    if meta_loss == "brier":
+        n_cls = int(np.asarray(oof_list[0]).shape[1]) if np.asarray(oof_list[0]).ndim == 2 else 2
+        Y_oh = np.eye(n_cls, dtype=float)[y_int]
+        P_stack = np.stack(
+            [
+                np.clip(np.asarray(p, dtype=float), PROB_EPS, 1.0 - PROB_EPS)
+                for p in oof_list
+            ],
+            axis=0,
+        )  # (M, n, C)
+
+        def _brier_loss(w: np.ndarray) -> float:
+            blend = np.tensordot(w, P_stack, axes=(0, 0))
+            return float(np.mean(np.sum((blend - Y_oh) ** 2, axis=1)))
+
+        def _brier_grad(w: np.ndarray) -> np.ndarray:
+            blend = np.tensordot(w, P_stack, axes=(0, 0))
+            diff = blend - Y_oh  # (n, C)
+            return (2.0 / n) * np.einsum("mnc,nc->m", P_stack, diff)
+
+        return _solve_simplex_convex(_brier_loss, _brier_grad, M, w0)
+
+    # Default: cross-entropy log-loss with exact analytic gradient (Ch. 5 & 16)
+    correct = np.column_stack(
+        [np.clip(np.asarray(p, dtype=float)[np.arange(n), y_int], PROB_EPS, 1.0 - PROB_EPS) for p in oof_list]
+    )
+
+    def _nll(w: np.ndarray) -> float:
+        blend = np.clip(correct @ w, PROB_EPS, 1.0)
+        return float(-np.mean(np.log(blend)))
+
+    def _nll_grad(w: np.ndarray) -> np.ndarray:
+        blend = np.clip(correct @ w, PROB_EPS, 1.0)
+        return -(correct / blend[:, None]).mean(axis=0)
+
+    return _solve_simplex_convex(_nll, _nll_grad, M, w0)
+
+
 def optimize_super_learner_weights(
     oof_list: list[np.ndarray],
     y: np.ndarray,
@@ -465,78 +708,8 @@ def optimize_super_learner_weights(
     meta_loss: str = "log_loss",
 ) -> np.ndarray:
     """Solve convex Super Learner metalearner weights (w >= 0, sum(w) = 1)."""
-    M = len(oof_list)
-    if M == 0:
-        return np.array([], dtype=float)
-    if M == 1:
-        return np.array([1.0], dtype=float)
-
-    if task_type == "quantitative":
-        Z = np.column_stack([np.asarray(p, dtype=float) for p in oof_list])
-        y_arr = np.asarray(y, dtype=float)
-        try:
-            w_nnls, _ = optimize.nnls(Z, y_arr)
-            w0 = w_nnls / np.sum(w_nnls) if np.sum(w_nnls) > 1e-9 else np.full(M, 1.0 / M)
-        except Exception:
-            w0 = np.full(M, 1.0 / M)
-
-        def _mse_loss(w: np.ndarray) -> float:
-            pred = Z @ w
-            return float(np.mean((y_arr - pred) ** 2))
-
-        res = optimize.minimize(
-            _mse_loss,
-            w0,
-            method="SLSQP",
-            bounds=[(0.0, 1.0)] * M,
-            constraints={"type": "eq", "fun": lambda w: float(np.sum(w) - 1.0)},
-            options={"maxiter": 120},
-        )
-        w = np.clip(res.x if res.success else w0, 0.0, 1.0)
-        return w / np.sum(w) if np.sum(w) > 1e-9 else np.full(M, 1.0 / M)
-
-    # Qualitative: minimize log-loss or Brier score over convex combination of probabilities
-    y_int = np.asarray(y, dtype=int)
-    n = len(y_int)
-    w0 = np.full(M, 1.0 / M, dtype=float)
-
-    if meta_loss == "brier":
-        n_cls = int(np.asarray(oof_list[0]).shape[1]) if np.asarray(oof_list[0]).ndim == 2 else 2
-        Y_oh = np.eye(n_cls, dtype=float)[y_int]
-        P_stack = np.stack([np.asarray(p, dtype=float) for p in oof_list], axis=0)  # (M, n, C)
-
-        def _brier_loss(w: np.ndarray) -> float:
-            blend = np.tensordot(w, P_stack, axes=(0, 0))
-            return float(np.mean(np.sum((blend - Y_oh) ** 2, axis=1)))
-
-        res = optimize.minimize(
-            _brier_loss,
-            w0,
-            method="SLSQP",
-            bounds=[(0.0, 1.0)] * M,
-            constraints={"type": "eq", "fun": lambda w: float(np.sum(w) - 1.0)},
-            options={"maxiter": 120},
-        )
-        w = np.clip(res.x if res.success else w0, 0.0, 1.0)
-        return w / np.sum(w) if np.sum(w) > 1e-9 else np.full(M, 1.0 / M)
-
-    # Default: cross-entropy log-loss
-    true_probs = np.column_stack([np.clip(np.asarray(p, dtype=float)[np.arange(n), y_int], 1e-7, 1.0) for p in oof_list])
-
-    def _nll(w: np.ndarray) -> float:
-        blend = np.clip(true_probs @ w, 1e-7, 1.0)
-        return float(-np.mean(np.log(blend)))
-
-    res = optimize.minimize(
-        _nll,
-        w0,
-        method="SLSQP",
-        bounds=[(0.0, 1.0)] * M,
-        constraints={"type": "eq", "fun": lambda w: float(np.sum(w) - 1.0)},
-        options={"maxiter": 120},
-    )
-    w = np.clip(res.x if res.success else w0, 0.0, 1.0)
-    return w / np.sum(w) if np.sum(w) > 1e-9 else np.full(M, 1.0 / M)
+    w, _gap, _ok = optimize_super_learner_weights_audited(oof_list, y, task_type, meta_loss=meta_loss)
+    return w
 
 
 def _make_cv_splits(
@@ -545,8 +718,58 @@ def _make_cv_splits(
     seed: int,
     y: np.ndarray,
     task_type: str,
+    split_strategy: str = "stratified",
+    groups: Optional[np.ndarray] = None,
+    time_order: Optional[np.ndarray] = None,
+    time_gap: int = 0,
 ) -> list[tuple[np.ndarray, np.ndarray]]:
-    """Generate stratified (qualitative) or shuffled (quantitative) K-fold train/test indices."""
+    """Generate Stratified/Random, Grouped K-Fold, or Chronological Time-Series CV splits."""
+    all_idx = np.arange(n, dtype=int)
+
+    if split_strategy == "time" and time_order is not None:
+        order = np.argsort(time_order, kind="mergesort")
+        k = max(2, min(int(n_folds), max(2, n // 4)))
+        gap = max(0, int(time_gap))
+        block_size = max(2, n // (k + 1))
+        splits_t: list[tuple[np.ndarray, np.ndarray]] = []
+        for f_idx in range(k):
+            te_start = (f_idx + 1) * block_size
+            te_end = n if f_idx == k - 1 else min(n, te_start + block_size)
+            tr_end = te_start - gap
+            if tr_end < 4 or te_end <= te_start:
+                continue
+            tr_idx = np.sort(order[:tr_end])
+            te_idx = np.sort(order[te_start:te_end])
+            splits_t.append((tr_idx, te_idx))
+        if splits_t:
+            return splits_t
+
+    if split_strategy == "group" and groups is not None:
+        uniq_g = np.unique(groups)
+        k = max(2, min(int(n_folds), len(uniq_g)))
+        rng = np.random.default_rng(seed)
+        g_list = list(uniq_g)
+        rng.shuffle(g_list)
+        # Assign groups to folds greedily to balance fold sizes without ever splitting a group
+        g_sizes = {g: int(np.sum(groups == g)) for g in g_list}
+        g_list.sort(key=lambda g: g_sizes[g], reverse=True)
+        fold_groups: list[list[Any]] = [[] for _ in range(k)]
+        fold_counts = [0] * k
+        for g in g_list:
+            tgt = int(np.argmin(fold_counts))
+            fold_groups[tgt].append(g)
+            fold_counts[tgt] += g_sizes[g]
+        splits_g: list[tuple[np.ndarray, np.ndarray]] = []
+        for f_idx in range(k):
+            te_g = set(fold_groups[f_idx])
+            te_mask = np.array([gv in te_g for gv in groups], dtype=bool)
+            te_idx = all_idx[te_mask]
+            tr_idx = all_idx[~te_mask]
+            if len(tr_idx) > 0 and len(te_idx) > 0:
+                splits_g.append((tr_idx, te_idx))
+        if splits_g:
+            return splits_g
+
     k = max(2, min(int(n_folds), n // 2))
     rng = np.random.default_rng(seed)
 
@@ -563,7 +786,6 @@ def _make_cv_splits(
         perm = rng.permutation(n)
         fold_arrays = [np.sort(f) for f in np.array_split(perm, k)]
 
-    all_idx = np.arange(n, dtype=int)
     splits: list[tuple[np.ndarray, np.ndarray]] = []
     for f_idx in range(k):
         test_idx = fold_arrays[f_idx]
@@ -575,12 +797,16 @@ def _make_cv_splits(
 
 
 def _weighted_blend(preds_list: list[np.ndarray], weights: np.ndarray, task_type: str) -> np.ndarray:
+    """Convex combination of candidate predictions (pre-clips probabilities before blending for exact Ch. 5/16 alignment)."""
     out = np.zeros_like(preds_list[0], dtype=float)
     for w, p in zip(weights, preds_list):
         if w > 0:
-            out += float(w) * np.asarray(p, dtype=float)
+            arr = np.asarray(p, dtype=float)
+            if task_type == "qualitative":
+                arr = np.clip(arr, PROB_EPS, 1.0 - PROB_EPS)
+            out += float(w) * arr
     if task_type == "qualitative":
-        out = np.clip(out, 1e-7, 1.0)
+        out = np.clip(out, PROB_EPS, 1.0)
         out /= np.sum(out, axis=1, keepdims=True)
     return out
 
@@ -740,7 +966,16 @@ def run_repeated_nested_super_learner(
     decision_threshold = float(np.clip(float(config.get("decision_threshold", 0.20)), 0.02, 0.98))
     test_split_pct = float(np.clip(float(config.get("test_split_pct", 0.0)), 0.0, 50.0))
 
+    split_strategy = str(config.get("split_strategy", "stratified"))
+    if split_strategy not in {"stratified", "group", "time"}:
+        split_strategy = "stratified"
+    group_col = str(config.get("group_col") or "").strip() or None
+    time_col = str(config.get("time_col") or "").strip() or None
+    time_gap = max(0, int(config.get("time_gap", 0)))
+
     n_repeats = max(1, int(config.get("n_repeats", 3)))
+    if split_strategy == "time":
+        n_repeats = 1  # Chronological forward-chaining is deterministic
     n_outer_folds = max(2, int(config.get("n_outer_folds", 5)))
     n_inner_folds = max(2, int(config.get("n_inner_folds", 4)))
     seed = int(config.get("seed", 42))
@@ -811,8 +1046,41 @@ def run_repeated_nested_super_learner(
                 n_total_clean = len(df_full_clean)
             t_encoded_full = t_num
 
+    # Extract optional group / time arrays on full clean dataset
+    groups_full: Optional[np.ndarray] = None
+    time_order_full: Optional[np.ndarray] = None
+    if split_strategy == "group":
+        if not group_col or group_col not in df_full_clean.columns:
+            raise ValueError("Grouped CV requires a valid group_col present in the dataset.")
+        groups_full = df_full_clean[group_col].astype(str).to_numpy(dtype=object)
+        if len(np.unique(groups_full)) < max(2, n_outer_folds):
+            raise ValueError(f"Group column '{group_col}' has fewer unique groups ({len(np.unique(groups_full))}) than n_outer_folds ({n_outer_folds}).")
+    elif split_strategy == "time":
+        if not time_col or time_col not in df_full_clean.columns:
+            raise ValueError("Chronological time split requires a valid time_col present in the dataset.")
+        s_time = df_full_clean[time_col]
+        num_t = pd.to_numeric(s_time, errors="coerce")
+        if num_t.notna().all():
+            time_order_full = num_t.to_numpy(dtype=float)
+        else:
+            dt_t = pd.to_datetime(s_time, errors="coerce")
+            if dt_t.notna().all():
+                time_order_full = dt_t.astype("int64").to_numpy(dtype=float)
+            else:
+                time_order_full = np.arange(n_total_clean, dtype=float)
+
     # Optional Train (Development) / Untouched Holdout Test Split
-    dev_idx, test_idx = _make_train_test_split(n_total_clean, test_split_pct, seed=seed, y=y_all_full, task_type=response_type)
+    dev_idx, test_idx = _make_train_test_split(
+        n_total_clean,
+        test_split_pct,
+        seed=seed,
+        y=y_all_full,
+        task_type=response_type,
+        split_strategy=split_strategy,
+        groups=groups_full,
+        time_order=time_order_full,
+        time_gap=time_gap,
+    )
     has_holdout = len(test_idx) >= 5 and len(dev_idx) >= max(16, n_outer_folds * 3)
     if test_split_pct > 0.0 and not has_holdout:
         raise ValueError(
@@ -824,13 +1092,20 @@ def run_repeated_nested_super_learner(
         df_clean = df_full_clean.iloc[dev_idx].reset_index(drop=True)
         y_all = y_all_full[dev_idx]
         t_encoded = t_encoded_full[dev_idx] if t_encoded_full is not None else None
+        groups_dev = groups_full[dev_idx] if groups_full is not None else None
+        time_order_dev = time_order_full[dev_idx] if time_order_full is not None else None
         df_holdout = df_full_clean.iloc[test_idx].reset_index(drop=True)
         y_holdout = y_all_full[test_idx]
         t_encoded_holdout = t_encoded_full[test_idx] if t_encoded_full is not None else None
+        if split_strategy == "group" and groups_full is not None:
+            if np.intersect1d(groups_full[dev_idx], groups_full[test_idx]).size > 0:
+                raise RuntimeError("Group leakage detected between Development and Holdout Test sets.")
     else:
         df_clean = df_full_clean
         y_all = y_all_full
         t_encoded = t_encoded_full
+        groups_dev = groups_full
+        time_order_dev = time_order_full
         df_holdout = None
         y_holdout = None
         t_encoded_holdout = None
@@ -843,14 +1118,20 @@ def run_repeated_nested_super_learner(
     pred_shape = (n_obs,) if response_type == "quantitative" else (n_obs, n_classes)
     oof_accum: dict[str, np.ndarray] = {lid: np.zeros(pred_shape, dtype=float) for lid in learners}
     oof_sl_accum = np.zeros(pred_shape, dtype=float)
+    oof_discrete_accum = np.zeros(pred_shape, dtype=float)
     oof_counts = np.zeros(n_obs, dtype=float)
     repeat_oof_sl: list[np.ndarray] = [np.zeros(pred_shape, dtype=float) for _ in range(n_repeats)]
+    repeat_oof_seen: list[np.ndarray] = [np.zeros(n_obs, dtype=int) for _ in range(n_repeats)]
     tuned_hp_history: dict[str, list[dict[str, Any]]] = {lid: [] for lid in learners}
 
     outer_fold_metrics: list[dict[str, Any]] = []
     weights_history: list[np.ndarray] = []
+    kkt_gaps: list[float] = []
+    kkt_audits_ok: list[bool] = []
+    audit_warnings: list[str] = []
     fold_learner_metrics: dict[str, list[dict[str, float]]] = {lid: [] for lid in learners}
     sl_fold_metrics_list: list[dict[str, float]] = []
+    discrete_fold_metrics_list: list[dict[str, float]] = []
     total_missing_imputed = 0
 
     # Causal accumulators per row (averaged over R repeats)
@@ -877,8 +1158,23 @@ def run_repeated_nested_super_learner(
     custom_map = (r_ctx or {}).get("custom_r_learners") or {}
 
     for r_idx in range(n_repeats):
-        outer_splits = _make_cv_splits(n_obs, n_outer_folds, seed=seed + r_idx * 101, y=y_all, task_type=response_type)
+        outer_splits = _make_cv_splits(
+            n_obs,
+            n_outer_folds,
+            seed=seed + r_idx * 101,
+            y=y_all,
+            task_type=response_type,
+            split_strategy=split_strategy,
+            groups=groups_dev,
+            time_order=time_order_dev,
+            time_gap=time_gap,
+        )
         for f_idx, (outer_tr, outer_te) in enumerate(outer_splits):
+            if np.intersect1d(outer_tr, outer_te).size > 0:
+                raise RuntimeError("Outer split overlap detected.")
+            if split_strategy == "group" and groups_dev is not None:
+                if np.intersect1d(groups_dev[outer_tr], groups_dev[outer_te]).size > 0:
+                    raise RuntimeError("Outer group leakage detected.")
             df_out_tr = df_clean.iloc[outer_tr].reset_index(drop=True)
             df_out_te = df_clean.iloc[outer_te].reset_index(drop=True)
             y_out_tr = y_all[outer_tr]
@@ -891,11 +1187,19 @@ def run_repeated_nested_super_learner(
                 seed=seed + r_idx * 1000 + f_idx * 17,
                 y=y_out_tr,
                 task_type=response_type,
+                split_strategy=split_strategy,
+                groups=groups_dev[outer_tr] if groups_dev is not None else None,
+                time_order=time_order_dev[outer_tr] if time_order_dev is not None else None,
+                time_gap=time_gap,
             )
 
             # Precompute fold-isolated imputed matrices once per inner fold
             cached_inner: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+            inner_seen = np.zeros(len(outer_tr), dtype=int)
             for in_tr, in_va in inner_splits:
+                if np.intersect1d(in_tr, in_va).size > 0:
+                    raise RuntimeError("Inner split overlap detected.")
+                inner_seen[in_va] += 1
                 df_in_tr = df_out_tr.iloc[in_tr].reset_index(drop=True)
                 df_in_va = df_out_tr.iloc[in_va].reset_index(drop=True)
                 in_prep = FoldPreprocessor(
@@ -909,8 +1213,13 @@ def run_repeated_nested_super_learner(
                 X_in_va, _, _ = in_prep.transform(df_in_va, is_train=False)
                 cached_inner.append((in_tr, in_va, X_in_tr, X_in_va))
 
+            if split_strategy != "time" and not np.all(inner_seen == 1):
+                raise RuntimeError("Inner OOF coverage audit failed (rows not predicted exactly once).")
+            inner_elig = inner_seen > 0
+
             tuned_hps: dict[str, dict[str, Any]] = {}
             inner_oof_preds: list[np.ndarray] = []
+            inner_losses_per_learner: list[float] = []
             in_shape = (len(outer_tr),) if response_type == "quantitative" else (len(outer_tr), n_classes)
 
             for lid in learners:
@@ -934,7 +1243,7 @@ def run_repeated_nested_super_learner(
                             r_ctx=r_ctx,
                         )
                         cand_oof[in_va] = preds_va
-                    loss = _primary_loss(y_out_tr, cand_oof, response_type, n_classes, meta_loss=meta_loss)
+                    loss = _primary_loss(y_out_tr[inner_elig], cand_oof[inner_elig], response_type, n_classes, meta_loss=meta_loss)
                     if loss < best_loss:
                         best_loss = loss
                         best_hp = hp
@@ -942,17 +1251,26 @@ def run_repeated_nested_super_learner(
 
                 tuned_hps[lid] = best_hp
                 tuned_hp_history[lid].append(best_hp)
-                inner_oof_preds.append(best_oof)
+                inner_oof_preds.append(best_oof[inner_elig])
+                inner_losses_per_learner.append(float(best_loss))
 
-            # Optimize Super Learner convex weights strictly from inner OOF predictions
-            w_fold = optimize_super_learner_weights(inner_oof_preds, y_out_tr, response_type, meta_loss=meta_loss)
+            # Discrete Super Learner: single best learner on inner OOF
+            discrete_best_idx = int(np.argmin(inner_losses_per_learner))
+            discrete_winner_id = learners[discrete_best_idx]
+
+            # Optimize Super Learner convex weights strictly from inner OOF predictions (with KKT gap audit)
+            w_fold, fold_kkt_gap, fold_kkt_ok = optimize_super_learner_weights_audited(
+                inner_oof_preds, y_out_tr[inner_elig], response_type, meta_loss=meta_loss
+            )
             weights_history.append(w_fold)
+            kkt_gaps.append(float(fold_kkt_gap))
+            kkt_audits_ok.append(bool(fold_kkt_ok))
 
             # Optional inner-fold Platt logistic recalibration (binary qualitative only, zero leakage)
             fold_cal_params: Optional[tuple[float, float]] = None
             if apply_recalibration and response_type == "qualitative" and n_classes == 2:
                 sl_inner_oof = _weighted_blend(inner_oof_preds, w_fold, response_type)
-                fold_cal_params = _fit_platt_recalibration((y_out_tr == 1).astype(int), sl_inner_oof[:, 1])
+                fold_cal_params = _fit_platt_recalibration((y_out_tr[inner_elig] == 1).astype(int), sl_inner_oof[:, 1])
 
             # --- OUTER FIT & TEST EVALUATION ---
             out_prep = FoldPreprocessor(
@@ -1029,12 +1347,17 @@ def run_repeated_nested_super_learner(
             if fold_cal_params is not None:
                 sl_batch_pred = _apply_platt_recalibration(sl_batch_pred, fold_cal_params[0], fold_cal_params[1])
             sl_te = sl_batch_pred[:n_te]
+            discrete_te = outer_preds_per_learner[discrete_best_idx]
             oof_sl_accum[outer_te] += sl_te
+            oof_discrete_accum[outer_te] += discrete_te
             repeat_oof_sl[r_idx][outer_te] = sl_te
+            repeat_oof_seen[r_idx][outer_te] += 1
             oof_counts[outer_te] += 1.0
 
             m_sl = compute_metrics(y_out_te, sl_te, response_type, n_classes)
+            m_disc = compute_metrics(y_out_te, discrete_te, response_type, n_classes)
             sl_fold_metrics_list.append(m_sl)
+            discrete_fold_metrics_list.append(m_disc)
 
             outer_fold_metrics.append(
                 {
@@ -1044,6 +1367,10 @@ def run_repeated_nested_super_learner(
                     "n_train": int(len(outer_tr)),
                     "n_test": int(len(outer_te)),
                     "super_learner_metrics": m_sl,
+                    "discrete_sl_winner": discrete_winner_id,
+                    "discrete_sl_metrics": m_disc,
+                    "kkt_gap": float(fold_kkt_gap),
+                    "kkt_audit_ok": bool(fold_kkt_ok),
                     "weights": {learners[i]: round(float(w_fold[i]), 4) for i in range(M)},
                     "learner_metrics": fold_learner_scores,
                 }
@@ -1105,17 +1432,43 @@ def run_repeated_nested_super_learner(
                     a_given_w_accum[outer_te] += a_hat
                     y_given_w_accum[outer_te] += y_hat_w
 
-    # Average repeat-level OOF predictions
+    # Outer OOF coverage audit (Ch. 4 & 6)
+    coverage_audit_ok = True
+    if split_strategy != "time":
+        for r_i in range(n_repeats):
+            if not np.all(repeat_oof_seen[r_i] == 1):
+                coverage_audit_ok = False
+                audit_warnings.append(f"Repeat {r_i + 1} did not cover all development rows exactly once.")
+    outer_elig = oof_counts > 0
+    if not np.any(outer_elig):
+        raise RuntimeError("No outer test rows were evaluated.")
+
+    # Average repeat-level OOF predictions (restricted to eligible outer rows for time splits)
     denom = np.maximum(1.0, oof_counts)
     oof_sl_final = oof_sl_accum / (denom if response_type == "quantitative" else denom[:, None])
+    oof_discrete_final = oof_discrete_accum / (denom if response_type == "quantitative" else denom[:, None])
     oof_learners_final = {
         lid: oof_accum[lid] / (denom if response_type == "quantitative" else denom[:, None])
         for lid in learners
     }
 
-    mean_weights = np.mean(np.vstack(weights_history), axis=0)
+    # Degenerate / constant learner detector (Ch. 10 & 18)
+    for lid in learners:
+        if lid == "prevalence":
+            continue
+        p_l = oof_learners_final[lid][outer_elig]
+        vals_l = p_l if response_type == "quantitative" else p_l[:, 1]
+        if float(np.std(vals_l)) < 1e-6:
+            audit_warnings.append(
+                f"Candidate '{lid}' produced near-constant outer predictions (std={np.std(vals_l):.2e}); inspect class balance or leaf size."
+            )
+
+    w_mat = np.vstack(weights_history)
+    mean_weights = np.mean(w_mat, axis=0)
     mean_weights = mean_weights / np.sum(mean_weights) if np.sum(mean_weights) > 1e-9 else np.full(M, 1.0 / M)
+    sd_weights = np.std(w_mat, axis=0, ddof=1) if len(weights_history) > 1 else np.zeros(M, dtype=float)
     weights_dict = {learners[i]: round(float(mean_weights[i]), 4) for i in range(M)}
+    weights_sd_dict = {learners[i]: round(float(sd_weights[i]), 4) for i in range(M)}
 
     # Aggregate mean ± SD outer fold metrics
     def _agg_metrics(list_of_dicts: list[dict[str, float]]) -> dict[str, Any]:
@@ -1128,20 +1481,26 @@ def run_repeated_nested_super_learner(
         return agg
 
     sl_summary = _agg_metrics(sl_fold_metrics_list)
-    sl_oof_metrics = compute_metrics(y_all, oof_sl_final, response_type, n_classes)
+    sl_oof_metrics = compute_metrics(y_all[outer_elig], oof_sl_final[outer_elig], response_type, n_classes)
     for k, v in sl_oof_metrics.items():
         sl_summary[f"oof_{k}"] = v
+
+    discrete_sl_summary = _agg_metrics(discrete_fold_metrics_list)
+    disc_oof_metrics = compute_metrics(y_all[outer_elig], oof_discrete_final[outer_elig], response_type, n_classes)
+    for k, v in disc_oof_metrics.items():
+        discrete_sl_summary[f"oof_{k}"] = v
 
     base_results: dict[str, Any] = {}
     for idx, lid in enumerate(learners):
         b_agg = _agg_metrics(fold_learner_metrics[lid])
-        b_oof = compute_metrics(y_all, oof_learners_final[lid], response_type, n_classes)
+        b_oof = compute_metrics(y_all[outer_elig], oof_learners_final[lid][outer_elig], response_type, n_classes)
         for k, v in b_oof.items():
             b_agg[f"oof_{k}"] = v
         base_results[lid] = {
             "id": lid,
             "name": get_learner_display_name(lid, custom_map),
             "weight": weights_dict[lid],
+            "weight_sd": weights_sd_dict[lid],
             "metrics": b_agg,
         }
 
@@ -1295,14 +1654,17 @@ def run_repeated_nested_super_learner(
     # Per-repeat OOF metrics (Bates et al., 2021: repeat-level variability rather than naive fold SE)
     per_repeat_list: list[dict[str, Any]] = []
     for r_i in range(n_repeats):
-        rm = compute_metrics(y_all, repeat_oof_sl[r_i], response_type, n_classes)
+        elig_r = repeat_oof_seen[r_i] > 0
+        rm = compute_metrics(y_all[elig_r], repeat_oof_sl[r_i][elig_r], response_type, n_classes)
         per_repeat_list.append({"repeat": r_i + 1, **rm})
     repeat_summary = _agg_metrics([{k: v for k, v in d.items() if k != "repeat"} for d in per_repeat_list])
     repeat_metrics = {"per_repeat": per_repeat_list, "summary": repeat_summary}
 
     # Clinical & calibration evaluation on Development OOF predictions (binary qualitative)
     clinical_eval_dev = (
-        compute_clinical_evaluation(y_all, oof_sl_final, n_classes=n_classes, custom_threshold=decision_threshold)
+        compute_clinical_evaluation(
+            y_all[outer_elig], oof_sl_final[outer_elig], n_classes=n_classes, custom_threshold=decision_threshold
+        )
         if response_type == "qualitative" and n_classes == 2
         else None
     )
@@ -1318,7 +1680,64 @@ def run_repeated_nested_super_learner(
             counts_hp[key_s] = (cnt + 1, orig)
         locked_hps[lid] = max(counts_hp.values(), key=lambda t: t[0])[1]
 
-    # Locked Development preprocessor & optional Platt recalibration fitted strictly on Dev OOF
+    # --- TRUE FULL-DEVELOPMENT REFIT (Ch. 9: learn final weights on ALL development rows via inner CV) ---
+    dev_inner_splits = _make_cv_splits(
+        n_obs,
+        n_inner_folds,
+        seed=seed + 5000,
+        y=y_all,
+        task_type=response_type,
+        split_strategy=split_strategy,
+        groups=groups_dev,
+        time_order=time_order_dev,
+        time_gap=time_gap,
+    )
+    cached_dev_inner: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+    dev_inner_seen = np.zeros(n_obs, dtype=int)
+    for in_tr, in_va in dev_inner_splits:
+        dev_inner_seen[in_va] += 1
+        df_itr = df_clean.iloc[in_tr].reset_index(drop=True)
+        df_iva = df_clean.iloc[in_va].reset_index(drop=True)
+        ip = FoldPreprocessor(
+            predictor_specs,
+            knn_k=knn_k,
+            knn_weights=knn_weights,
+            imputation_method=imputation_method,
+            add_missing_indicators=add_missing_indicators,
+        ).fit(df_itr)
+        X_itr, _, _ = ip.transform(df_itr, is_train=True)
+        X_iva, _, _ = ip.transform(df_iva, is_train=False)
+        cached_dev_inner.append((in_tr, in_va, X_itr, X_iva))
+
+    dev_inner_elig = dev_inner_seen > 0
+    dev_oof_list: list[np.ndarray] = []
+    dev_inner_losses: list[float] = []
+    for lid in learners:
+        cand_dev_oof = np.zeros(pred_shape, dtype=float)
+        for in_tr, in_va, X_itr, X_iva in cached_dev_inner:
+            cand_dev_oof[in_va] = fit_and_predict_learner(
+                lid,
+                X_itr,
+                y_all[in_tr],
+                X_iva,
+                response_type,
+                n_classes,
+                classes,
+                hyperparams=locked_hps[lid],
+                r_ctx=r_ctx,
+            )
+        dev_oof_list.append(cand_dev_oof[dev_inner_elig])
+        dev_inner_losses.append(
+            _primary_loss(y_all[dev_inner_elig], cand_dev_oof[dev_inner_elig], response_type, n_classes, meta_loss=meta_loss)
+        )
+
+    final_dev_weights_arr, final_dev_kkt_gap, final_dev_kkt_ok = optimize_super_learner_weights_audited(
+        dev_oof_list, y_all[dev_inner_elig], response_type, meta_loss=meta_loss
+    )
+    final_dev_weights_dict = {learners[i]: round(float(final_dev_weights_arr[i]), 4) for i in range(M)}
+    final_discrete_best_idx = int(np.argmin(dev_inner_losses))
+
+    # Locked Development preprocessor & optional Platt recalibration fitted strictly on Dev inner OOF
     locked_prep = FoldPreprocessor(
         predictor_specs,
         knn_k=knn_k,
@@ -1329,7 +1748,8 @@ def run_repeated_nested_super_learner(
     X_dev_locked, _, _ = locked_prep.transform(df_clean, is_train=True)
     locked_cal_params: Optional[tuple[float, float]] = None
     if apply_recalibration and response_type == "qualitative" and n_classes == 2:
-        locked_cal_params = _fit_platt_recalibration((y_all == 1).astype(int), oof_sl_final[:, 1])
+        sl_dev_inner_oof = _weighted_blend(dev_oof_list, final_dev_weights_arr, response_type)
+        locked_cal_params = _fit_platt_recalibration((y_all[dev_inner_elig] == 1).astype(int), sl_dev_inner_oof[:, 1])
 
     # Build single-pass batch for Untouched Holdout Test evaluation + Grouped Permutation Importance
     holdout_results: Optional[dict[str, Any]] = None
@@ -1386,25 +1806,42 @@ def run_repeated_nested_super_learner(
 
     X_locked_batch = np.vstack(locked_blocks)
     locked_preds_per_learner: list[np.ndarray] = []
+    fitted_native_models: dict[str, Any] = {}
+    all_native_python = all(lid in NATIVE_LEARNER_CATALOG for lid in learners)
     ho_base_metrics: dict[str, dict[str, float]] = {}
+    ho_base_preds: dict[str, np.ndarray] = {}
 
     for lid in learners:
-        lp = fit_and_predict_learner(
-            lid,
-            X_dev_locked,
-            y_all,
-            X_locked_batch,
-            response_type,
-            n_classes,
-            classes,
-            hyperparams=locked_hps[lid],
-            r_ctx=r_ctx,
-        )
+        if lid in NATIVE_LEARNER_CATALOG:
+            mdl_obj = fit_learner_model(
+                lid,
+                X_dev_locked,
+                y_all,
+                response_type,
+                n_classes,
+                hyperparams=locked_hps[lid],
+                seed=seed,
+            )
+            fitted_native_models[lid] = mdl_obj
+            lp = mdl_obj.predict(X_locked_batch)
+        else:
+            lp = fit_and_predict_learner(
+                lid,
+                X_dev_locked,
+                y_all,
+                X_locked_batch,
+                response_type,
+                n_classes,
+                classes,
+                hyperparams=locked_hps[lid],
+                r_ctx=r_ctx,
+            )
         locked_preds_per_learner.append(lp)
         if has_holdout and y_holdout is not None:
+            ho_base_preds[lid] = lp[:n_eval_full]
             ho_base_metrics[lid] = compute_metrics(y_holdout, lp[:n_eval_full], response_type, n_classes)
 
-    sl_locked_batch = _weighted_blend(locked_preds_per_learner, mean_weights, response_type)
+    sl_locked_batch = _weighted_blend(locked_preds_per_learner, final_dev_weights_arr, response_type)
     if locked_cal_params is not None:
         sl_locked_batch = _apply_platt_recalibration(sl_locked_batch, locked_cal_params[0], locked_cal_params[1])
 
@@ -1412,7 +1849,18 @@ def run_repeated_nested_super_learner(
 
     if has_holdout and y_holdout is not None:
         ho_metrics = compute_metrics(y_holdout, sl_eval_base_pred, response_type, n_classes)
+        ho_disc_pred = locked_preds_per_learner[final_discrete_best_idx][:n_eval_full]
+        ho_disc_metrics = compute_metrics(y_holdout, ho_disc_pred, response_type, n_classes)
         ho_ci = _bootstrap_holdout_ci(y_holdout, sl_eval_base_pred, response_type, n_classes, n_boot=200, seed=seed)
+        ho_paired_ci = _bootstrap_paired_comparison(
+            y_holdout,
+            sl_eval_base_pred,
+            ho_base_preds,
+            response_type,
+            n_classes,
+            n_boot=500,
+            seed=seed,
+        )
         ho_clinical = (
             compute_clinical_evaluation(y_holdout, sl_eval_base_pred, n_classes=n_classes, custom_threshold=decision_threshold)
             if response_type == "qualitative" and n_classes == 2
@@ -1443,7 +1891,10 @@ def run_repeated_nested_super_learner(
             "train_pct": round(100.0 * n_obs / max(1, n_total_clean), 1),
             "test_pct": round(100.0 * len(y_holdout) / max(1, n_total_clean), 1),
             "metrics": ho_metrics,
+            "discrete_sl_winner": learners[final_discrete_best_idx],
+            "discrete_sl_metrics": ho_disc_metrics,
             "bootstrap_ci": ho_ci,
+            "paired_bootstrap_ci": ho_paired_ci,
             "clinical_evaluation": ho_clinical,
             "base_learner_metrics": ho_base_metrics,
             "holdout_causal_contrasts": ho_causal,
@@ -1496,12 +1947,25 @@ def run_repeated_nested_super_learner(
         split_tag = f" | {100 - int(round(test_split_pct))}/{int(round(test_split_pct))}" if has_holdout else ""
         run_name = f"{prefix}: {response_var} ({n_repeats}×{n_outer_folds}/{n_inner_folds}{split_tag})"
 
-    return sanitize_json(
+    engine_info = get_python_backend_info()
+    audit_report = {
+        "python_engine": engine_info,
+        "coverage_audit_ok": bool(coverage_audit_ok),
+        "all_kkt_audits_ok": bool(all(kkt_audits_ok) and final_dev_kkt_ok),
+        "max_outer_kkt_gap": float(max(kkt_gaps)) if kkt_gaps else 0.0,
+        "final_dev_kkt_gap": float(final_dev_kkt_gap),
+        "n_outer_splits_audited": int(len(kkt_gaps)),
+        "warnings": audit_warnings,
+    }
+
+    run_id = new_id("mdl")
+    result_dict = sanitize_json(
         {
-            "id": new_id("mdl"),
+            "id": run_id,
             "name": run_name,
             "dataset_source": str(config.get("dataset_source", "pooled")),
             "mode": "causal_super_learner" if do_causal else "prediction",
+            "python_engine": engine_info,
             "response_var": response_var,
             "response_type": response_type,
             "response_ref_level": actual_resp_ref,
@@ -1520,13 +1984,18 @@ def run_repeated_nested_super_learner(
                 "n_repeats": n_repeats,
                 "n_outer_folds": n_outer_folds,
                 "n_inner_folds": n_inner_folds,
-                "total_outer_splits": n_repeats * n_outer_folds,
+                "total_outer_splits": len(outer_fold_metrics),
+                "split_strategy": split_strategy,
+                "group_col": group_col,
+                "time_col": time_col,
+                "time_gap": time_gap,
                 "meta_loss": meta_loss if response_type == "qualitative" else "mse",
                 "apply_recalibration": apply_recalibration,
                 "decision_threshold": decision_threshold,
             },
             "split_config": {
                 "has_holdout": has_holdout,
+                "split_strategy": split_strategy,
                 "train_pct": round(100.0 - test_split_pct, 1),
                 "test_pct": round(test_split_pct, 1),
                 "n_total": int(n_total_clean),
@@ -1535,13 +2004,18 @@ def run_repeated_nested_super_learner(
             },
             "learners": learners,
             "summary_metrics": sl_summary,
+            "discrete_sl_metrics": discrete_sl_summary,
             "repeat_metrics": repeat_metrics,
             "outer_fold_metrics": outer_fold_metrics,
             "super_learner_weights": weights_dict,
+            "super_learner_weights_sd": weights_sd_dict,
+            "final_dev_weights": final_dev_weights_dict,
             "base_learner_results": base_results,
             "clinical_evaluation": clinical_eval_dev,
             "holdout_results": holdout_results,
             "grouped_importance": grouped_importance,
+            "audit_report": audit_report,
+            "has_deployable_bundle": bool(all_native_python and len(fitted_native_models) == len(learners)),
             "data_audit": data_audit,
             "causal_results": causal_results,
             "glm_coefficients": glm_coefs,
@@ -1551,6 +2025,27 @@ def run_repeated_nested_super_learner(
             "notes": str(config.get("notes", "")),
         }
     )
+
+    if all_native_python and len(fitted_native_models) == len(learners):
+        result_dict["_serializable_bundle"] = {
+            "model_id": run_id,
+            "model_name": run_name,
+            "response_var": response_var,
+            "response_type": response_type,
+            "response_ref_level": actual_resp_ref,
+            "classes": list(classes),
+            "n_classes": int(n_classes),
+            "predictor_specs": predictor_specs,
+            "learners": list(learners),
+            "weights": final_dev_weights_arr.astype(float),
+            "cal_params": locked_cal_params,
+            "decision_threshold": float(decision_threshold),
+            "meta_loss": meta_loss,
+            "preprocessor": locked_prep,
+            "models": fitted_native_models,
+            "engine_info": engine_info,
+        }
+    return result_dict
 
 
 def compare_saved_models(models: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1789,3 +2284,209 @@ def combine_saved_models(
             "notes": f"Combined {M} saved models using {method}.",
         }
     )
+
+
+def score_external_dataframe(bundle: dict[str, Any], df_ext: pd.DataFrame) -> dict[str, Any]:
+    """Score a new external DataFrame with a frozen full-development Super Learner bundle (Ch. 9 & 21)."""
+    if df_ext is None or len(df_ext) == 0:
+        raise ValueError("External dataset is empty.")
+
+    predictor_specs = list(bundle["predictor_specs"])
+    required_cols = [s["name"] for s in predictor_specs]
+    missing_cols = [c for c in required_cols if c not in df_ext.columns]
+    if missing_cols:
+        raise ValueError(f"External dataset is missing required predictor column(s): {', '.join(missing_cols)}")
+
+    prep: FoldPreprocessor = bundle["preprocessor"]
+    X_ext, _, meta = prep.transform(df_ext, is_train=False)
+    learners: list[str] = list(bundle["learners"])
+    models: dict[str, Any] = bundle["models"]
+    weights = np.asarray(bundle["weights"], dtype=float)
+    response_type: str = bundle["response_type"]
+    n_classes: int = int(bundle["n_classes"])
+    classes: list[str] = list(bundle.get("classes") or [])
+    cal_params = bundle.get("cal_params")
+
+    base_preds_list: list[np.ndarray] = []
+    base_preds_map: dict[str, np.ndarray] = {}
+    for lid in learners:
+        p = models[lid].predict(X_ext)
+        base_preds_list.append(p)
+        base_preds_map[lid] = p
+
+    sl_pred = _weighted_blend(base_preds_list, weights, response_type)
+    if cal_params is not None and response_type == "qualitative" and n_classes == 2:
+        sl_pred = _apply_platt_recalibration(sl_pred, cal_params[0], cal_params[1])
+
+    # Build preview rows (up to 50) + summary
+    preview_rows: list[dict[str, Any]] = []
+    n_ext = len(df_ext)
+    for i in range(min(50, n_ext)):
+        row: dict[str, Any] = {"row_index": i}
+        if response_type == "quantitative":
+            row["super_learner_pred"] = round(float(sl_pred[i]), 5)
+            for lid in learners:
+                row[lid] = round(float(base_preds_map[lid][i]), 5)
+        else:
+            p1 = float(sl_pred[i, 1]) if n_classes == 2 else float(np.max(sl_pred[i]))
+            row["super_learner_prob"] = round(p1, 5)
+            row["predicted_class"] = classes[int(np.argmax(sl_pred[i]))] if classes else str(int(np.argmax(sl_pred[i])))
+        preview_rows.append(row)
+
+    # Optional external validation if ground-truth response column is present
+    response_var = bundle["response_var"]
+    ext_eval: Optional[dict[str, Any]] = None
+    if response_var in df_ext.columns:
+        valid_mask, y_ext, _ = encode_response(
+            df_ext[response_var], response_type, ref_level=bundle.get("response_ref_level")
+        )
+        if int(np.sum(valid_mask)) >= 5:
+            sl_v = sl_pred[valid_mask]
+            base_v = {lid: base_preds_map[lid][valid_mask] for lid in learners}
+            ext_metrics = compute_metrics(y_ext, sl_v, response_type, n_classes=n_classes)
+            ext_ci = _bootstrap_holdout_ci(y_ext, sl_v, response_type, n_classes, n_boot=200, seed=42)
+            ext_paired = _bootstrap_paired_comparison(y_ext, sl_v, base_v, response_type, n_classes, n_boot=500, seed=42)
+            ext_clin = (
+                compute_clinical_evaluation(
+                    y_ext, sl_v, n_classes=n_classes, custom_threshold=float(bundle.get("decision_threshold", 0.20))
+                )
+                if response_type == "qualitative" and n_classes == 2
+                else None
+            )
+            ext_eval = {
+                "n_valid_outcome": int(len(y_ext)),
+                "metrics": ext_metrics,
+                "bootstrap_ci": ext_ci,
+                "paired_bootstrap_ci": ext_paired,
+                "clinical_evaluation": ext_clin,
+                "base_learner_metrics": {
+                    lid: compute_metrics(y_ext, base_v[lid], response_type, n_classes=n_classes) for lid in learners
+                },
+            }
+
+    return sanitize_json(
+        {
+            "model_id": bundle["model_id"],
+            "model_name": bundle["model_name"],
+            "n_rows_scored": int(n_ext),
+            "n_missing_imputed": int(meta.get("n_missing_imputed", 0)),
+            "response_var": response_var,
+            "response_type": response_type,
+            "classes": classes,
+            "has_ground_truth_validation": ext_eval is not None,
+            "external_validation": ext_eval,
+            "preview_predictions": preview_rows,
+        }
+    )
+
+
+def export_model_csv(model_run: dict[str, Any], kind: str = "predictions") -> str:
+    """Export reproducible CSV tables (predictions, weights, or repeats) per Ch. 7 & 21."""
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+
+    if kind == "weights":
+        learners = list(model_run.get("learners") or [])
+        writer.writerow(["split_index", "repeat", "outer_fold", "n_train", "n_test", "kkt_gap", "kkt_audit_ok", "discrete_sl_winner", *learners])
+        for fm in model_run.get("outer_fold_metrics") or []:
+            wmap = fm.get("weights") or {}
+            writer.writerow(
+                [
+                    fm.get("split_index"),
+                    fm.get("repeat"),
+                    fm.get("outer_fold"),
+                    fm.get("n_train"),
+                    fm.get("n_test"),
+                    fm.get("kkt_gap", ""),
+                    fm.get("kkt_audit_ok", ""),
+                    fm.get("discrete_sl_winner", ""),
+                    *[wmap.get(lid, "") for lid in learners],
+                ]
+            )
+        return buf.getvalue()
+
+    if kind == "repeats":
+        per_rep = (model_run.get("repeat_metrics") or {}).get("per_repeat") or []
+        if not per_rep:
+            writer.writerow(["repeat"])
+            return buf.getvalue()
+        cols = list(per_rep[0].keys())
+        writer.writerow(cols)
+        for row in per_rep:
+            writer.writerow([row.get(c, "") for c in cols])
+        return buf.getvalue()
+
+    # Default: outer OOF predictions
+    oof = model_run.get("oof_predictions") or {}
+    y_true = oof.get("y_true") or []
+    sl_pred = oof.get("super_learner_pred") or []
+    classes = oof.get("classes") or []
+    if model_run.get("response_type") == "quantitative":
+        writer.writerow(["row_index", "y_true", "super_learner_pred"])
+        for i, (yt, yp) in enumerate(zip(y_true, sl_pred)):
+            writer.writerow([i, yt, yp])
+    else:
+        prob_cols = [f"prob_{c}" for c in classes] if classes else ["prob_0", "prob_1"]
+        writer.writerow(["row_index", "y_true_index", *prob_cols])
+        for i, (yt, yp) in enumerate(zip(y_true, sl_pred)):
+            vals = yp if isinstance(yp, list) else [1.0 - float(yp), float(yp)]
+            writer.writerow([i, yt, *vals])
+    return buf.getvalue()
+
+
+def generate_tripod_methods_paragraph(model_run: dict[str, Any]) -> str:
+    """Auto-generate a reproducible TRIPOD+AI Methods & Audit summary from a saved model run (Ch. 22)."""
+    cv = model_run.get("cv_config") or {}
+    sp = model_run.get("split_config") or {}
+    imp = model_run.get("imputation") or {}
+    aud = model_run.get("audit_report") or {}
+    sm = model_run.get("summary_metrics") or {}
+    eng = model_run.get("python_engine") or {}
+    ho = model_run.get("holdout_results")
+    learners = model_run.get("learners") or []
+    is_quant = model_run.get("response_type") == "quantitative"
+
+    split_desc = (
+        f"Data (n={sp.get('n_total')}) were partitioned ({sp.get('train_pct')}% development n={sp.get('n_train')}, "
+        f"{sp.get('test_pct')}% untouched holdout test n={sp.get('n_test')}) using {cv.get('split_strategy', 'stratified')} splitting."
+        if sp.get("has_holdout")
+        else f"All n={sp.get('n_total', (model_run.get('oof_predictions') or {}).get('n_obs'))} eligible observations were evaluated using full-sample {cv.get('split_strategy', 'stratified')} repeated nested cross-validation."
+    )
+    loss_name = "mean squared error (MSE)" if is_quant else ("Brier score" if cv.get("meta_loss") == "brier" else "binomial/multinomial log-loss")
+    metric_str = (
+        f"mean outer RMSE={sm.get('rmse')} (SD={sm.get('rmse_sd')}), R²={sm.get('r2')}"
+        if is_quant
+        else f"mean outer log-loss={sm.get('log_loss')} (SD={sm.get('log_loss_sd')}), AUROC={sm.get('auc')}, Brier={sm.get('brier')}"
+    )
+    ho_str = ""
+    if ho:
+        hm = ho.get("metrics") or {}
+        if is_quant:
+            ho_str = f" On the untouched holdout test set (n={ho.get('n_test')}), the locked full-development Super Learner achieved RMSE={hm.get('rmse')} and R²={hm.get('r2')}."
+        else:
+            ho_str = f" On the untouched holdout test set (n={ho.get('n_test')}), the locked full-development Super Learner achieved log-loss={hm.get('log_loss')}, AUROC={hm.get('auc')}, Brier={hm.get('brier')}, and Scaled Brier (IPA)={hm.get('scaled_brier')}."
+
+    lines = [
+        f"# TRIPOD+AI Methods & Reproducibility Summary — {model_run.get('name')}",
+        "",
+        f"**Engine:** {eng.get('engine_label', 'Python')} | **Response:** `{model_run.get('response_var')}` ({model_run.get('response_type')}) | **Mode:** `{model_run.get('mode')}`",
+        "",
+        "## Methods Paragraph",
+        (
+            f"We developed and validated a convex Super Learner for `{model_run.get('response_var')}` ({model_run.get('response_type')}) "
+            f"using {len(learners)} prespecified candidate learners ({', '.join(learners)}). {split_desc} "
+            f"Natural outcome prevalence was preserved without artificial oversampling or SMOTE. "
+            f"Missing predictor values were handled strictly inside each training fold using outcome-free `{imp.get('method')}` imputation "
+            f"({imp.get('total_cells_imputed', 0)} imputed cells across outer splits). "
+            f"Model development and internal assessment used {cv.get('n_repeats')}×{cv.get('n_outer_folds')} repeated outer cross-validation "
+            f"({cv.get('total_outer_splits')} outer splits) with {cv.get('n_inner_folds')}-fold inner cross-validation for hyperparameter tuning "
+            f"and simplex-constrained convex weight optimization minimizing {loss_name} via analytic gradients (SLSQP + KKT gap verification; "
+            f"max outer KKT gap = {aud.get('max_outer_kkt_gap', 0):.2e}, coverage audit = {'passed' if aud.get('coverage_audit_ok', True) else 'flagged'}). "
+            f"Across outer development splits, the Super Learner achieved {metric_str}.{ho_str} "
+            f"A separate full-development refit re-estimated final ensemble weights on all development observations for deployment."
+        ),
+        "",
+        "## Final Full-Development Weights",
+        ", ".join(f"`{k}`: {v}" for k, v in (model_run.get("final_dev_weights") or model_run.get("super_learner_weights") or {}).items()),
+    ]
+    return "\n".join(lines) + "\n"

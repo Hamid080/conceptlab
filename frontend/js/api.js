@@ -161,4 +161,12 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     }),
+  scoreExternalFile: (projectId, modelId, file) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    return request(`/api/projects/${projectId}/models/${modelId}/score`, {
+      method: "POST",
+      body: fd,
+    });
+  },
 };

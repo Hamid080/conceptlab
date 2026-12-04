@@ -12,7 +12,7 @@
       <div class="brand-logo">CL</div>
       <div>
         <div class="brand-title">ConceptLab</div>
-        <div class="brand-sub">Multi-Dataset Discovery · Causal DAG · R-Powered Super Learner</div>
+        <div class="brand-sub">Python-First Hybrid Super Learner · Causal DAG · Multi-Dataset Discovery</div>
       </div>
     </div>
 
@@ -25,9 +25,10 @@
         <select id="versionSelect" title="Active Framework Version"></select>
         <button id="btnCompareVersions" class="btn btn-sm" disabled>Compare</button>
       </div>
-      <button id="btnRPackages" class="btn btn-sm" title="Install CRAN R Packages &amp; Configure Rscript">
+      <span id="pyEngineBadge" class="badge badge-emerald" title="Active Python ML Engine">Python Engine</span>
+      <button id="btnRPackages" class="btn btn-sm" title="Optional R Bridge for R-only packages (e.g. mgcv::gam)">
         <span id="rStatusDot" style="width:8px;height:8px;border-radius:50%;background:#64748b;display:inline-block;"></span>
-        R Packages
+        R Bridge (Optional)
       </button>
       <button id="btnLLMSettings" class="btn btn-sm">
         <span id="llmStatusDot" style="width:8px;height:8px;border-radius:50%;background:#64748b;display:inline-block;"></span>
@@ -346,6 +347,7 @@
                 <label>Imputation Method</label>
                 <select id="slImputeMethod">
                   <option value="knn_gower" selected>Gower k-NN (Mixed-Type Recommended Default)</option>
+                  <option value="median_missing_category">Median + __MISSING__ Category (Deployment-Safe Baseline)</option>
                   <option value="mice_chained">MICE Chained Equations (Outcome-Free)</option>
                   <option value="rf_impute">Random Forest (missForestPredict-style)</option>
                   <option value="median_mode">Median / Mode (Simple Benchmark)</option>
@@ -407,6 +409,28 @@
                 <input type="checkbox" id="slRecalibrate" />
                 <span>Apply inner-fold Platt logistic recalibration (binary outcomes)</span>
               </label>
+              <div class="grid-2" style="grid-template-columns:1.2fr 1fr;gap:8px;margin-top:8px;">
+                <div class="form-field" style="margin:0;">
+                  <label>CV Split Design (Leakage Control)</label>
+                  <select id="slSplitStrategy">
+                    <option value="stratified" selected>Stratified / Random (1 row per person)</option>
+                    <option value="group">Grouped K-Fold (Person / Site / Cluster)</option>
+                    <option value="time">Chronological Forward-Chaining (Time)</option>
+                  </select>
+                </div>
+                <div class="form-field" id="slGroupColWrap" style="margin:0;display:none;">
+                  <label>Group / Cluster Column</label>
+                  <select id="slGroupCol"></select>
+                </div>
+                <div class="form-field" id="slTimeColWrap" style="margin:0;display:none;">
+                  <label>Time / Date Column</label>
+                  <select id="slTimeCol"></select>
+                </div>
+              </div>
+              <div class="form-field" id="slTimeGapWrap" style="margin:6px 0 0;display:none;">
+                <label>Chronological Gap (rows between train &amp; test)</label>
+                <input type="number" id="slTimeGap" min="0" max="100" value="0" />
+              </div>
             </div>
           </div>
 
@@ -442,13 +466,21 @@
               <h2 class="card-title">3. Super Learner &amp; Causal Interpretation Results</h2>
               <div id="slActiveMetaLine" class="muted small"></div>
             </div>
+            <div class="toolbar-group">
+              <button id="btnExportSlPreds" class="btn btn-sm">Predictions CSV</button>
+              <button id="btnExportSlWeights" class="btn btn-sm">Weights &amp; KKT CSV</button>
+              <button id="btnExportSlRepeats" class="btn btn-sm">Repeats CSV</button>
+              <button id="btnExportSlMethods" class="btn btn-sm btn-primary">TRIPOD+AI Methods</button>
+            </div>
           </div>
           <div class="stack">
+            <div id="slAuditStripBox"></div>
             <div id="slHoldoutResultsBox"></div>
             <div id="slCausalResultsBox"></div>
             <div id="slLearnersResultsBox"></div>
             <div id="slClinicalEvalBox"></div>
             <div id="slGroupedImpBox"></div>
+            <div id="slExternalScoreBox"></div>
             <div id="slGlmCoefsBox"></div>
           </div>
         </div>

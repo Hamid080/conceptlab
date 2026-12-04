@@ -3,9 +3,15 @@
 from __future__ import annotations
 
 import json
+import pickle
 import shutil
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
+
+try:
+    import joblib
+except ImportError:
+    joblib = None  # type: ignore[assignment]
 
 import pandas as pd
 
@@ -117,6 +123,36 @@ class ProjectStore:
 
     def delete_dataset_file(self, project_id: str, dataset_id: str) -> bool:
         fpath = self._dataset_file(project_id, dataset_id)
+        if fpath.exists():
+            fpath.unlink()
+            return True
+        return False
+
+    def _model_bundle_file(self, project_id: str, model_id: str) -> Path:
+        bdir = self._project_dir(project_id) / "model_bundles"
+        bdir.mkdir(parents=True, exist_ok=True)
+        return bdir / f"{model_id}.bundle"
+
+    def save_model_bundle(self, project_id: str, model_id: str, bundle: dict[str, Any]) -> Path:
+        fpath = self._model_bundle_file(project_id, model_id)
+        if joblib is not None:
+            joblib.dump(bundle, fpath)
+        else:
+            with fpath.open("wb") as fh:
+                pickle.dump(bundle, fh, protocol=pickle.HIGHEST_PROTOCOL)
+        return fpath
+
+    def load_model_bundle(self, project_id: str, model_id: str) -> dict[str, Any]:
+        fpath = self._model_bundle_file(project_id, model_id)
+        if not fpath.exists():
+            raise FileNotFoundError(f"Saved deployable bundle not found for model '{model_id}'.")
+        if joblib is not None:
+            return joblib.load(fpath)
+        with fpath.open("rb") as fh:
+            return pickle.load(fh)
+
+    def delete_model_bundle(self, project_id: str, model_id: str) -> bool:
+        fpath = self._model_bundle_file(project_id, model_id)
         if fpath.exists():
             fpath.unlink()
             return True

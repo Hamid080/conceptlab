@@ -1579,16 +1579,24 @@ function renderModelingControls(schema) {
   const colMap = new Map(cols.map((c) => [c.name, c]));
   const totalMissing = cols.reduce((acc, c) => acc + (c.missing_count || 0), 0);
   document.getElementById("slKnnMissingInfo").textContent =
-    totalMissing > 0 ? `${totalMissing} missing cells · Fold-isolated k-NN` : "0 missing cells · Ready";
+    totalMissing > 0 ? `${totalMissing} missing cells · Fold-isolated` : "0 missing cells · Ready";
+  const pyBadge = document.getElementById("pyEngineBadge");
+  if (pyBadge && schema.python_engine?.engine_label) {
+    pyBadge.textContent = schema.python_engine.engine_label;
+  }
 
   const respSel = document.getElementById("slResponseSelect");
   const treatSel = document.getElementById("slTreatmentSelect");
+  const grpSel = document.getElementById("slGroupCol");
+  const timeSel = document.getElementById("slTimeCol");
   const prevResp = respSel.value;
   const prevTreat = treatSel.value;
 
   const optsHtml = cols.map((c) => `<option value="${esc(c.name)}">${esc(c.name)} (${c.suggested_type})</option>`).join("");
   respSel.innerHTML = optsHtml;
   treatSel.innerHTML = optsHtml;
+  if (grpSel) grpSel.innerHTML = optsHtml;
+  if (timeSel) timeSel.innerHTML = optsHtml;
 
   // Smart default response (last column or recovery/productivity/retention)
   const preferredResp = cols.find((c) => /recovery|remission|productivity|retention|outcome/i.test(c.name)) || cols[cols.length - 1];
@@ -1920,6 +1928,31 @@ function renderActiveModelResult() {
 
   const isQuant = run.response_type === "quantitative";
 
+  // -1. Optimization & Leakage Audit Strip (Ch. 4, 5, 10, 16)
+  const audBox = document.getElementById("slAuditStripBox");
+  const aud = run.audit_report;
+  if (audBox && aud) {
+    const gapVal = aud.max_outer_kkt_gap ?? 0;
+    const gapStr = gapVal < 1e-12 ? "0.00" : gapVal.toExponential(2);
+    audBox.innerHTML = `
+      <div class="finding-item" style="margin:0;padding:10px 12px;border-color:rgba(16,185,129,0.4);">
+        <div class="chips">
+          <span class="badge badge-emerald">${esc(aud.python_engine?.engine_label || "Python Engine")}</span>
+          <span class="badge ${aud.all_kkt_audits_ok ? "badge-emerald" : "badge-amber"}">KKT Gap ≤ 1e-6: ${aud.all_kkt_audits_ok ? "Certified" : "Check"} (max=${gapStr})</span>
+          <span class="badge ${aud.coverage_audit_ok ? "badge-emerald" : "badge-rose"}">OOF Coverage Audit: ${aud.coverage_audit_ok ? "Passed" : "Flagged"}</span>
+          <span class="badge badge-sky">Split: ${esc(cv.split_strategy || "stratified")}</span>
+          ${run.has_deployable_bundle ? `<span class="badge badge-violet">Frozen Full-Dev Bundle Saved</span>` : ""}
+        </div>
+        ${
+          aud.warnings?.length
+            ? `<div class="small" style="color:#fcd34d;margin-top:6px;">${aud.warnings.map((w) => `⚠ ${esc(w)}`).join("<br/>")}</div>`
+            : ""
+        }
+      </div>`;
+  } else if (audBox) {
+    audBox.innerHTML = "";
+  }
+
   // 0. Untouched Holdout Test Set Card (when Train/Test split was enabled)
   const hoBox = document.getElementById("slHoldoutResultsBox");
   const ho = run.holdout_results;
@@ -1940,13 +1973,23 @@ function renderActiveModelResult() {
         ${hm.auprc != null ? `<div class="kpi-box"><div class="kpi-label">Holdout AUPRC</div><div class="kpi-val">${hm.auprc.toFixed(4)}${fmtCi("auprc")}</div></div>` : ""}
         <div class="kpi-box"><div class="kpi-label">Holdout Brier</div><div class="kpi-val">${hm.brier?.toFixed(4) ?? "—"}${fmtCi("brier")}</div></div>
         ${hm.scaled_brier != null ? `<div class="kpi-box"><div class="kpi-label">Scaled Brier (IPA)</div><div class="kpi-val">${hm.scaled_brier.toFixed(4)}${fmtCi("scaled_brier")}</div></div>` : ""}`;
+    const pairedHtml = ho.paired_bootstrap_ci?.length
+      ? `<div class="small muted" style="margin-top:8px;"><strong>Paired Participant Bootstrap (SL − comparator, 500 draws; negative = SL lower loss):</strong></div>
+         <div class="chips" style="margin-top:4px;">${ho.paired_bootstrap_ci
+           .map(
+             (pb) =>
+               `<span class="badge ${pb.sl_better ? "badge-emerald" : "badge"}">vs ${esc(pb.comparator)}: ${pb.diff_sl_minus_comp >= 0 ? "+" : ""}${pb.diff_sl_minus_comp.toFixed(4)} [${pb.ci_low.toFixed(4)}, ${pb.ci_high.toFixed(4)}]</span>`
+           )
+           .join("")}</div>`
+      : "";
     hoBox.innerHTML = `
       <div class="finding-item" style="border-color:rgba(56,189,248,0.55);background:rgba(56,189,248,0.06);">
         <div class="finding-head">
-          <strong>Untouched Holdout Test Set Performance (${ho.test_pct}% Test, n=${ho.n_test} | Locked on ${ho.train_pct}% Train, n=${ho.n_train})</strong>
-          <span class="badge badge-sky">200-Draw Bootstrap 95% CIs</span>
+          <strong>Untouched Holdout Test Set Performance (${ho.test_pct}% Test, n=${ho.n_test} | Locked Full-Dev Model on ${ho.train_pct}% Train, n=${ho.n_train})</strong>
+          <span class="badge badge-sky">Bootstrap 95% CIs</span>
         </div>
         <div class="kpi-row" style="margin-top:8px;">${hoKpis}</div>
+        ${pairedHtml}
         ${
           ho.holdout_causal_contrasts?.length
             ? `<div class="chips" style="margin-top:8px;">${ho.holdout_causal_contrasts.map((c) => `<span class="badge badge-emerald">Holdout G-Comp ${esc(c.contrast)}: ${c.g_comp_ate_holdout >= 0 ? "+" : ""}${c.g_comp_ate_holdout.toFixed(4)}</span>`).join("")}</div>`
@@ -2008,17 +2051,32 @@ function renderActiveModelResult() {
       </div>`;
   }
 
-  // 2. Super Learner Weights & Base Learner Metrics (+ Repeat-Level Variability)
+  // 2. Super Learner Weights & Base Learner Metrics (+ Repeat-Level Variability + Discrete SL + Final Dev Weights)
   const sm = run.summary_metrics || {};
+  const dsm = run.discrete_sl_metrics || null;
+  const fdw = run.final_dev_weights || {};
   const rmSum = run.repeat_metrics?.summary || null;
   const baseRows = Object.values(run.base_learner_results || {});
   const slMetricsCells = isQuant
     ? `<td><strong>${sm.rmse?.toFixed(4) ?? "—"}</strong> <span class="small muted">±${sm.rmse_sd?.toFixed(3) ?? "0"}</span></td><td>${sm.mae?.toFixed(4) ?? "—"}</td><td><strong>${sm.r2?.toFixed(4) ?? "—"}</strong></td>`
     : `<td><strong>${sm.log_loss?.toFixed(4) ?? "—"}</strong> <span class="small muted">±${sm.log_loss_sd?.toFixed(3) ?? "0"}</span></td><td><strong>${sm.auc?.toFixed(4) ?? "—"}</strong></td><td>${sm.auprc != null ? sm.auprc.toFixed(4) : "—"}</td><td>${sm.brier?.toFixed(4) ?? "—"}</td><td>${sm.scaled_brier != null ? sm.scaled_brier.toFixed(4) : "—"}</td>`;
 
+  const discreteRowHtml = dsm
+    ? `<tr style="background:rgba(56,189,248,0.08);">
+        <td><strong>Discrete Super Learner (Best Single Inner-CV)</strong></td>
+        <td class="small muted">Best-1</td>
+        <td class="small muted">—</td>
+        ${
+          isQuant
+            ? `<td>${dsm.rmse?.toFixed(4) ?? "—"}</td><td>${dsm.mae?.toFixed(4) ?? "—"}</td><td>${dsm.r2?.toFixed(4) ?? "—"}</td>`
+            : `<td>${dsm.log_loss?.toFixed(4) ?? "—"}</td><td>${dsm.auc?.toFixed(4) ?? "—"}</td><td>${dsm.auprc != null ? dsm.auprc.toFixed(4) : "—"}</td><td>${dsm.brier?.toFixed(4) ?? "—"}</td><td>${dsm.scaled_brier != null ? dsm.scaled_brier.toFixed(4) : "—"}</td>`
+        }
+      </tr>`
+    : "";
+
   const repeatBadge = rmSum
     ? `<div class="small muted" style="margin-bottom:8px;">
-         <strong>Repeat-Level Variability (${run.repeat_metrics.per_repeat.length} repeats, Bates et al., 2021):</strong>
+         <strong>Repeat-Level Variability (${run.repeat_metrics.per_repeat.length} repeat${run.repeat_metrics.per_repeat.length > 1 ? "s" : ""}, Bates et al., 2021):</strong>
          ${isQuant ? `RMSE=${rmSum.rmse?.toFixed(4)} ± ${rmSum.rmse_sd?.toFixed(4)}, R²=${rmSum.r2?.toFixed(4)} ± ${rmSum.r2_sd?.toFixed(4)}` : `Log-Loss=${rmSum.log_loss?.toFixed(4)} ± ${rmSum.log_loss_sd?.toFixed(4)}, AUROC=${rmSum.auc?.toFixed(4)} ± ${rmSum.auc_sd?.toFixed(4)}, Brier=${rmSum.brier?.toFixed(4)} ± ${rmSum.brier_sd?.toFixed(4)}`}
        </div>`
     : "";
@@ -2030,25 +2088,30 @@ function renderActiveModelResult() {
         <thead>
           <tr>
             <th>Learner / Ensemble</th>
-            <th>SL Weight (α)</th>
+            <th>Mean Outer Weight (±SD)</th>
+            <th>Final Dev Weight</th>
             ${isQuant ? "<th>Outer RMSE</th><th>Outer MAE</th><th>Outer R²</th>" : "<th>Outer Log-Loss</th><th>Outer AUROC</th><th>AUPRC</th><th>Brier</th><th>Scaled Brier (IPA)</th>"}
           </tr>
         </thead>
         <tbody>
           <tr style="background:rgba(16,185,129,0.12);">
-            <td><strong>★ Super Learner Ensemble</strong></td>
+            <td><strong>★ Convex Super Learner Ensemble</strong></td>
+            <td><span class="badge badge-emerald">1.000</span></td>
             <td><span class="badge badge-emerald">1.000</span></td>
             ${slMetricsCells}
           </tr>
+          ${discreteRowHtml}
           ${baseRows
             .map((b) => {
               const bm = b.metrics || {};
+              const fw = fdw[b.id];
               const cells = isQuant
                 ? `<td>${bm.rmse?.toFixed(4) ?? "—"}</td><td>${bm.mae?.toFixed(4) ?? "—"}</td><td>${bm.r2?.toFixed(4) ?? "—"}</td>`
                 : `<td>${bm.log_loss?.toFixed(4) ?? "—"}</td><td>${bm.auc?.toFixed(4) ?? "—"}</td><td>${bm.auprc != null ? bm.auprc.toFixed(4) : "—"}</td><td>${bm.brier?.toFixed(4) ?? "—"}</td><td>${bm.scaled_brier != null ? bm.scaled_brier.toFixed(4) : "—"}</td>`;
               return `<tr>
                 <td>${esc(b.name)}</td>
-                <td>${(b.weight * 100).toFixed(1)}%</td>
+                <td>${(b.weight * 100).toFixed(1)}%${b.weight_sd != null ? ` <span class="small muted">±${(b.weight_sd * 100).toFixed(1)}%</span>` : ""}</td>
+                <td>${fw != null ? `${(fw * 100).toFixed(1)}%` : "—"}</td>
                 ${cells}
               </tr>`;
             })
@@ -2064,7 +2127,9 @@ function renderActiveModelResult() {
   if (!clin) {
     clinBox.innerHTML = "";
   } else {
-    const slopeColor = Math.abs(clin.calibration_slope - 1.0) <= 0.15 ? "badge-emerald" : "badge-amber";
+    const slopeVal = clin.calibration_slope;
+    const slopeColor = slopeVal == null ? "badge" : Math.abs(slopeVal - 1.0) <= 0.15 ? "badge-emerald" : "badge-amber";
+    const slopeText = slopeVal == null ? "N/A (constant)" : `${slopeVal.toFixed(3)} (ideal 1)`;
     const intColor = Math.abs(clin.calibration_intercept) <= 0.15 ? "badge-emerald" : "badge-amber";
     clinBox.innerHTML = `
       <div class="finding-item" style="border-color:rgba(167,139,250,0.4);">
@@ -2072,7 +2137,7 @@ function renderActiveModelResult() {
           <strong>Calibration, Decision Curve Analysis (DCA) &amp; Operational Thresholds (${clinSource})</strong>
           <div class="chips">
             <span class="badge ${intColor}">Cal Intercept: ${clin.calibration_intercept >= 0 ? "+" : ""}${clin.calibration_intercept.toFixed(3)} (ideal 0)</span>
-            <span class="badge ${slopeColor}">Cal Slope: ${clin.calibration_slope.toFixed(3)} (ideal 1)</span>
+            <span class="badge ${slopeColor}">Cal Slope: ${slopeText}</span>
             <span class="badge badge-sky">Scaled Brier (IPA): ${clin.scaled_brier.toFixed(3)}</span>
           </div>
         </div>
@@ -2140,6 +2205,75 @@ function renderActiveModelResult() {
           })
           .join("")}
       </div>`;
+  }
+
+  // 2d. External Dataset Scoring & Validation (Frozen Full-Dev Bundle, Ch. 9 & 21)
+  const extBox = document.getElementById("slExternalScoreBox");
+  if (extBox) {
+    if (!run.has_deployable_bundle) {
+      extBox.innerHTML = "";
+    } else {
+      extBox.innerHTML = `
+        <div class="finding-item" style="border-color:rgba(16,185,129,0.4);">
+          <div class="finding-head">
+            <strong>Score / Externally Validate New Dataset (Frozen Full-Development Model)</strong>
+            <span class="badge badge-emerald">Schema-Checked · Handles Unseen Categories</span>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:8px;">
+            <input type="file" id="slExtFileInput" accept=".csv,.tsv,.xlsx,.json" />
+            <button id="btnScoreExternalFile" class="btn btn-sm btn-emerald">Score &amp; Validate File</button>
+            <span class="small muted">If the uploaded file also contains <code>${esc(run.response_var)}</code>, external metrics + paired bootstrap CIs are computed automatically.</span>
+          </div>
+          <div id="slExtScoreOutput" style="margin-top:8px;"></div>
+        </div>`;
+      document.getElementById("btnScoreExternalFile")?.addEventListener("click", async () => {
+        const fi = document.getElementById("slExtFileInput");
+        const outEl = document.getElementById("slExtScoreOutput");
+        if (!fi?.files?.length) return showToast("Choose an external CSV/XLSX file first.", "error");
+        outEl.innerHTML = `<span class="small muted">Scoring external rows…</span>`;
+        try {
+          const res = await api.scoreExternalFile(state.project.id, run.id, fi.files[0]);
+          const sr = res.scoring_result;
+          const ev = sr.external_validation;
+          const evHtml = ev
+            ? `<div class="kpi-row" style="margin:6px 0;">
+                 ${
+                   sr.response_type === "quantitative"
+                     ? `<div class="kpi-box"><div class="kpi-label">External RMSE</div><div class="kpi-val">${ev.metrics.rmse?.toFixed(4)}</div></div>
+                        <div class="kpi-box"><div class="kpi-label">External R²</div><div class="kpi-val">${ev.metrics.r2?.toFixed(4)}</div></div>`
+                     : `<div class="kpi-box"><div class="kpi-label">External Log-Loss</div><div class="kpi-val">${ev.metrics.log_loss?.toFixed(4)}</div></div>
+                        <div class="kpi-box"><div class="kpi-label">External AUROC</div><div class="kpi-val">${ev.metrics.auc?.toFixed(4)}</div></div>
+                        <div class="kpi-box"><div class="kpi-label">External Brier</div><div class="kpi-val">${ev.metrics.brier?.toFixed(4)}</div></div>
+                        <div class="kpi-box"><div class="kpi-label">Scaled Brier</div><div class="kpi-val">${ev.metrics.scaled_brier?.toFixed(4) ?? "—"}</div></div>`
+                 }
+               </div>`
+            : `<div class="small muted">No ground-truth column <code>${esc(sr.response_var)}</code> found — returned predictions only.</div>`;
+          const prevRows = (sr.preview_predictions || []).slice(0, 8);
+          outEl.innerHTML = `
+            <div class="small" style="color:#6ee7b7;">Scored <strong>${sr.n_rows_scored}</strong> rows (imputed ${sr.n_missing_imputed} missing cells).</div>
+            ${evHtml}
+            <div class="table-wrap" style="margin-top:6px;">
+              <table>
+                <thead><tr><th>Row</th><th>${sr.response_type === "quantitative" ? "Predicted Value" : "Predicted Prob (Event)"}</th>${sr.response_type === "qualitative" ? "<th>Predicted Class</th>" : ""}</tr></thead>
+                <tbody>
+                  ${prevRows
+                    .map(
+                      (r) => `<tr>
+                        <td>${r.row_index}</td>
+                        <td><strong>${sr.response_type === "quantitative" ? r.super_learner_pred : r.super_learner_prob}</strong></td>
+                        ${sr.response_type === "qualitative" ? `<td>${esc(r.predicted_class)}</td>` : ""}
+                      </tr>`
+                    )
+                    .join("")}
+                </tbody>
+              </table>
+            </div>`;
+          showToast(`Scored ${sr.n_rows_scored} external rows.`, "success");
+        } catch (err) {
+          outEl.innerHTML = `<span class="small" style="color:#fda4af;">${esc(err.message)}</span>`;
+        }
+      });
+    }
   }
 
   // 3. Reference-coded GLM Contrast Coefficients
@@ -2368,6 +2502,32 @@ function bindEvents() {
     if (wrap) wrap.style.opacity = isKnn ? "1" : "0.45";
   });
 
+  // CV Split Strategy toggle (Stratified vs Grouped vs Chronological Time)
+  const syncSplitStrategyUI = () => {
+    const strat = document.getElementById("slSplitStrategy")?.value || "stratified";
+    const gWrap = document.getElementById("slGroupColWrap");
+    const tWrap = document.getElementById("slTimeColWrap");
+    const gapWrap = document.getElementById("slTimeGapWrap");
+    if (gWrap) gWrap.style.display = strat === "group" ? "flex" : "none";
+    if (tWrap) tWrap.style.display = strat === "time" ? "flex" : "none";
+    if (gapWrap) gapWrap.style.display = strat === "time" ? "flex" : "none";
+  };
+  document.getElementById("slSplitStrategy")?.addEventListener("change", syncSplitStrategyUI);
+  syncSplitStrategyUI();
+
+  // Stage 4 Reproducible Exports (Predictions CSV, Weights & KKT CSV, Repeats CSV, TRIPOD+AI Methods)
+  const openSlExport = (kind) => {
+    if (!state.project || !state.activeModelRun) return;
+    window.open(
+      `/api/projects/${state.project.id}/models/${state.activeModelRun.id}/export?kind=${encodeURIComponent(kind)}`,
+      "_blank"
+    );
+  };
+  document.getElementById("btnExportSlPreds")?.addEventListener("click", () => openSlExport("predictions"));
+  document.getElementById("btnExportSlWeights")?.addEventListener("click", () => openSlExport("weights"));
+  document.getElementById("btnExportSlRepeats")?.addEventListener("click", () => openSlExport("repeats"));
+  document.getElementById("btnExportSlMethods")?.addEventListener("click", () => openSlExport("methods"));
+
   // Pre-Modeling Missingness & Sample-Size Audit button
   document.getElementById("btnRunModelingAudit")?.addEventListener("click", async () => {
     if (!state.project?.datasets?.length) return showToast("Load datasets first.", "error");
@@ -2424,6 +2584,10 @@ function bindEvents() {
         treatment_ref_level: mode === "causal_super_learner" && treatType === "qualitative" ? document.getElementById("slTreatmentRefSelect").value : null,
         predictor_specs: predictorSpecs,
         test_split_pct: testSplitPct,
+        split_strategy: document.getElementById("slSplitStrategy")?.value || "stratified",
+        group_col: document.getElementById("slGroupCol")?.value || null,
+        time_col: document.getElementById("slTimeCol")?.value || null,
+        time_gap: parseInt(document.getElementById("slTimeGap")?.value || "0", 10),
         imputation_method: document.getElementById("slImputeMethod")?.value || "knn_gower",
         add_missing_indicators: Boolean(document.getElementById("slAddMissInd")?.checked),
         knn_k: parseInt(document.getElementById("slKnnK").value || "5", 10),

@@ -11,6 +11,41 @@ from scipy import optimize
 
 from ..r_runtime import R_LEARNER_CATALOG, fit_predict_r_learner
 
+try:
+    import sklearn
+    from sklearn.dummy import DummyClassifier, DummyRegressor
+    from sklearn.ensemble import (
+        HistGradientBoostingClassifier,
+        HistGradientBoostingRegressor,
+        RandomForestClassifier,
+        RandomForestRegressor,
+    )
+    from sklearn.linear_model import ElasticNet, Lasso, LinearRegression, LogisticRegression, Ridge
+
+    HAS_SKLEARN = True
+    SKLEARN_VERSION: Optional[str] = getattr(sklearn, "__version__", "unknown")
+except ImportError:
+    HAS_SKLEARN = False
+    SKLEARN_VERSION = None
+
+try:
+    import joblib  # noqa: F401
+
+    HAS_JOBLIB = True
+except ImportError:
+    HAS_JOBLIB = False
+
+
+def get_python_backend_info() -> dict[str, Any]:
+    """Report active Python ML backend (scikit-learn hybrid vs pure NumPy/SciPy fallback)."""
+    return {
+        "engine": "scikit-learn" if HAS_SKLEARN else "numpy_scipy",
+        "engine_label": f"Python scikit-learn {SKLEARN_VERSION}" if HAS_SKLEARN else "Python NumPy/SciPy (Pure Native)",
+        "has_sklearn": HAS_SKLEARN,
+        "sklearn_version": SKLEARN_VERSION,
+        "has_joblib": HAS_JOBLIB,
+    }
+
 
 NATIVE_LEARNER_CATALOG: dict[str, dict[str, str]] = {
     "prevalence": {
@@ -942,6 +977,200 @@ class GAMModel:
         return probs / np.sum(probs, axis=1, keepdims=True)
 
 
+class _SklearnLearnerAdapter:
+    """Adapter wrapping scikit-learn estimators with strict class-order alignment and finite probability audits."""
+
+    def __init__(self, estimator: Any, task_type: str, n_classes: int = 2) -> None:
+        self.estimator = estimator
+        self.task_type = task_type
+        self.n_classes = max(2, int(n_classes)) if task_type == "qualitative" else 1
+        self._single_class_probs: Optional[np.ndarray] = None
+
+    def fit(self, X: np.ndarray, y: np.ndarray) -> "_SklearnLearnerAdapter":
+        X_arr = np.asarray(X, dtype=float)
+        if self.task_type == "quantitative":
+            self.estimator.fit(X_arr, np.asarray(y, dtype=float))
+            return self
+        y_int = np.asarray(y, dtype=int)
+        uniq = np.unique(y_int)
+        if len(uniq) < 2:
+            probs = np.full(self.n_classes, 1e-6, dtype=float)
+            probs[int(uniq[0])] = 1.0 - 1e-6 * (self.n_classes - 1)
+            self._single_class_probs = probs / np.sum(probs)
+            return self
+        self._single_class_probs = None
+        self.estimator.fit(X_arr, y_int)
+        return self
+
+    def predict(self, X: np.ndarray) -> np.ndarray:
+        X_arr = np.asarray(X, dtype=float)
+        n = len(X_arr)
+        if self.task_type == "quantitative":
+            out = np.asarray(self.estimator.predict(X_arr), dtype=float).ravel()
+            if not np.isfinite(out).all():
+                raise ValueError("Non-finite predictions returned by sklearn regressor.")
+            return out
+
+        if self._single_class_probs is not None:
+            return np.tile(self._single_class_probs, (n, 1))
+
+        raw_p = np.asarray(self.estimator.predict_proba(X_arr), dtype=float)
+        out = np.full((n, self.n_classes), 1e-6, dtype=float)
+        est_classes = np.asarray(self.estimator.classes_, dtype=int)
+        for col_idx, cls_val in enumerate(est_classes):
+            if 0 <= cls_val < self.n_classes:
+                out[:, cls_val] = raw_p[:, col_idx]
+        if not np.isfinite(out).all():
+            raise ValueError("Non-finite probabilities returned by sklearn classifier.")
+        out = np.clip(out, 1e-6, 1.0 - 1e-6)
+        out /= np.sum(out, axis=1, keepdims=True)
+        return out
+
+
+def _validate_prediction_output(pred: np.ndarray, task_type: str, n_classes: int) -> np.ndarray:
+    arr = np.asarray(pred, dtype=float)
+    if not np.isfinite(arr).all():
+        raise ValueError("Learner produced non-finite predictions.")
+    if task_type == "qualitative":
+        if arr.ndim == 1:
+            p1 = np.clip(arr, 1e-6, 1.0 - 1e-6)
+            arr = np.column_stack([1.0 - p1, p1])
+        if arr.shape[1] != n_classes:
+            raise ValueError(f"Expected {n_classes} probability columns, got {arr.shape[1]}.")
+        arr = np.clip(arr, 1e-6, 1.0 - 1e-6)
+        arr /= np.sum(arr, axis=1, keepdims=True)
+    return arr
+
+
+def fit_learner_model(
+    learner_id: str,
+    X_train: np.ndarray,
+    y_train: np.ndarray,
+    task_type: str,
+    n_classes: int,
+    hyperparams: Optional[dict[str, Any]] = None,
+    seed: int = 42,
+) -> Any:
+    """Fit and return a serializable Python learner (uses scikit-learn when available, else NumPy/SciPy)."""
+    hp = hyperparams or {}
+
+    if HAS_SKLEARN and learner_id in {"prevalence", "glm", "ridge", "lasso", "elastic_net", "random_forest", "xgboost_gbdt"}:
+        if task_type == "qualitative":
+            if learner_id == "prevalence":
+                est = DummyClassifier(strategy="prior")
+            elif learner_id == "glm":
+                est = LogisticRegression(C=1e4, max_iter=500)
+            elif learner_id == "ridge":
+                lam = max(1e-4, float(hp.get("lam", 1.0)))
+                est = LogisticRegression(C=1.0 / lam, max_iter=500)
+            elif learner_id == "lasso":
+                lam = max(1e-4, float(hp.get("lam", 0.02)))
+                c_val = 1.0 / max(1e-4, lam * max(1, len(X_train)) * 0.1)
+                est = LogisticRegression(penalty="l1", solver="saga", C=c_val, max_iter=600, random_state=seed)
+            elif learner_id == "elastic_net":
+                lam = max(1e-4, float(hp.get("lam", 0.02)))
+                c_val = 1.0 / max(1e-4, lam * max(1, len(X_train)) * 0.1)
+                est = LogisticRegression(
+                    penalty="elasticnet",
+                    solver="saga",
+                    l1_ratio=float(hp.get("l1_ratio", 0.5)),
+                    C=c_val,
+                    max_iter=600,
+                    random_state=seed,
+                )
+            elif learner_id == "random_forest":
+                est = RandomForestClassifier(
+                    n_estimators=max(40, int(hp.get("n_estimators", 80))),
+                    max_depth=hp.get("max_depth", 6),
+                    min_samples_leaf=int(hp.get("min_samples_leaf", 8)),
+                    random_state=seed,
+                )
+            else:  # xgboost_gbdt -> HistGradientBoostingClassifier
+                est = HistGradientBoostingClassifier(
+                    max_iter=max(40, int(hp.get("n_estimators", 60))),
+                    learning_rate=float(hp.get("learning_rate", 0.08)),
+                    max_depth=int(hp.get("max_depth", 3)),
+                    l2_regularization=float(hp.get("reg_lambda", 1.0)),
+                    early_stopping=False,
+                    random_state=seed,
+                )
+        else:
+            if learner_id == "prevalence":
+                est = DummyRegressor(strategy="mean")
+            elif learner_id == "glm":
+                est = LinearRegression()
+            elif learner_id == "ridge":
+                est = Ridge(alpha=max(1e-4, float(hp.get("lam", 1.0))))
+            elif learner_id == "lasso":
+                est = Lasso(alpha=max(1e-4, float(hp.get("lam", 0.02))), max_iter=1000)
+            elif learner_id == "elastic_net":
+                est = ElasticNet(
+                    alpha=max(1e-4, float(hp.get("lam", 0.02))),
+                    l1_ratio=float(hp.get("l1_ratio", 0.5)),
+                    max_iter=1000,
+                )
+            elif learner_id == "random_forest":
+                est = RandomForestRegressor(
+                    n_estimators=max(40, int(hp.get("n_estimators", 80))),
+                    max_depth=hp.get("max_depth", 6),
+                    min_samples_leaf=int(hp.get("min_samples_leaf", 8)),
+                    random_state=seed,
+                )
+            else:  # xgboost_gbdt -> HistGradientBoostingRegressor
+                est = HistGradientBoostingRegressor(
+                    max_iter=max(40, int(hp.get("n_estimators", 60))),
+                    learning_rate=float(hp.get("learning_rate", 0.08)),
+                    max_depth=int(hp.get("max_depth", 3)),
+                    l2_regularization=float(hp.get("reg_lambda", 1.0)),
+                    early_stopping=False,
+                    random_state=seed,
+                )
+        return _SklearnLearnerAdapter(est, task_type=task_type, n_classes=n_classes).fit(X_train, y_train)
+
+    # Pure NumPy/SciPy fallback (and always used for penalized cubic-spline GAM)
+    if learner_id == "prevalence":
+        return PrevalenceModel(task_type, n_classes=n_classes).fit(X_train, y_train)
+    if learner_id == "glm":
+        return LinearLogisticCore(task_type, n_classes=n_classes, lam=1e-4).fit(X_train, y_train)
+    if learner_id == "ridge":
+        return LinearLogisticCore(task_type, n_classes=n_classes, lam=hp.get("lam", 1.0)).fit(X_train, y_train)
+    if learner_id == "lasso":
+        return ElasticNetCore(task_type, n_classes=n_classes, lam=hp.get("lam", 0.02), l1_ratio=1.0).fit(X_train, y_train)
+    if learner_id == "elastic_net":
+        return ElasticNetCore(
+            task_type,
+            n_classes=n_classes,
+            lam=hp.get("lam", 0.02),
+            l1_ratio=hp.get("l1_ratio", 0.5),
+        ).fit(X_train, y_train)
+    if learner_id == "gam":
+        return GAMModel(
+            task_type,
+            n_classes=n_classes,
+            smooth_lam=hp.get("smooth_lam", 3.0),
+            n_knots=hp.get("n_knots", 3),
+        ).fit(X_train, y_train)
+    if learner_id == "random_forest":
+        return RandomForestModel(
+            task_type,
+            n_classes=n_classes,
+            n_estimators=hp.get("n_estimators", 24),
+            max_depth=hp.get("max_depth", 5),
+            min_samples_leaf=hp.get("min_samples_leaf", 8),
+        ).fit(X_train, y_train)
+    if learner_id == "xgboost_gbdt":
+        return XGBoostGBDTModel(
+            task_type,
+            n_classes=n_classes,
+            n_estimators=hp.get("n_estimators", 30),
+            learning_rate=hp.get("learning_rate", 0.1),
+            max_depth=hp.get("max_depth", 3),
+            reg_lambda=hp.get("reg_lambda", 1.0),
+        ).fit(X_train, y_train)
+
+    raise ValueError(f"Unknown native Python learner: {learner_id}")
+
+
 def fit_and_predict_learner(
     learner_id: str,
     X_train: np.ndarray,
@@ -953,55 +1182,17 @@ def fit_and_predict_learner(
     hyperparams: Optional[dict[str, Any]] = None,
     r_ctx: Optional[dict[str, Any]] = None,
 ) -> np.ndarray:
-    """Train and predict using either a native learner or a real R package learner."""
-    hp = hyperparams or {}
-
-    if learner_id == "prevalence":
-        return PrevalenceModel(task_type, n_classes=n_classes).fit(X_train, y_train).predict(X_test)
-    if learner_id == "glm":
-        return LinearLogisticCore(task_type, n_classes=n_classes, lam=1e-4).fit(X_train, y_train).predict(X_test)
-    if learner_id == "ridge":
-        return LinearLogisticCore(task_type, n_classes=n_classes, lam=hp.get("lam", 1.0)).fit(X_train, y_train).predict(X_test)
-    if learner_id == "lasso":
-        return ElasticNetCore(task_type, n_classes=n_classes, lam=hp.get("lam", 0.02), l1_ratio=1.0).fit(X_train, y_train).predict(X_test)
-    if learner_id == "elastic_net":
-        return ElasticNetCore(
-            task_type,
-            n_classes=n_classes,
-            lam=hp.get("lam", 0.02),
-            l1_ratio=hp.get("l1_ratio", 0.5),
-        ).fit(X_train, y_train).predict(X_test)
-    if learner_id == "gam":
-        return GAMModel(
-            task_type,
-            n_classes=n_classes,
-            smooth_lam=hp.get("smooth_lam", 3.0),
-            n_knots=hp.get("n_knots", 3),
-        ).fit(X_train, y_train).predict(X_test)
-    if learner_id == "random_forest":
-        return RandomForestModel(
-            task_type,
-            n_classes=n_classes,
-            n_estimators=hp.get("n_estimators", 24),
-            max_depth=hp.get("max_depth", 5),
-            min_samples_leaf=hp.get("min_samples_leaf", 8),
-        ).fit(X_train, y_train).predict(X_test)
-    if learner_id == "xgboost_gbdt":
-        return XGBoostGBDTModel(
-            task_type,
-            n_classes=n_classes,
-            n_estimators=hp.get("n_estimators", 30),
-            learning_rate=hp.get("learning_rate", 0.1),
-            max_depth=hp.get("max_depth", 3),
-            reg_lambda=hp.get("reg_lambda", 1.0),
-        ).fit(X_train, y_train).predict(X_test)
+    """Train and predict using either the hybrid Python engine or an optional R package learner."""
+    if learner_id in NATIVE_LEARNER_CATALOG:
+        model = fit_learner_model(learner_id, X_train, y_train, task_type, n_classes, hyperparams=hyperparams)
+        return _validate_prediction_output(model.predict(X_test), task_type, n_classes)
 
     if learner_id.startswith("r_") or (r_ctx and learner_id in (r_ctx.get("custom_r_learners") or {})):
         if not r_ctx or not r_ctx.get("root_dir"):
             raise RuntimeError(f"Missing R runtime context for R learner '{learner_id}'.")
         custom_map = r_ctx.get("custom_r_learners") or {}
         custom_code = custom_map.get(learner_id, {}).get("code", "")
-        return fit_predict_r_learner(
+        raw_pred = fit_predict_r_learner(
             learner_id=learner_id,
             X_train=X_train,
             y_train=y_train,
@@ -1012,5 +1203,6 @@ def fit_and_predict_learner(
             custom_path=r_ctx.get("rscript_path", ""),
             custom_r_code=custom_code,
         )
+        return _validate_prediction_output(raw_pred, task_type, n_classes)
 
     raise ValueError(f"Unknown learner: {learner_id}")
