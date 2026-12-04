@@ -16,8 +16,7 @@ authors:
     # orcid: "https://orcid.org/0000-0000-0000-0000"
 version: "3.1.0"
 date-released: "2026-12-04"
-# Add your Zenodo DOI here after Phase 5 release:
-# doi: "10.5281/zenodo.XXXXXXX"
+doi: "10.5281/zenodo.24830217"
 repository-code: "https://github.com/Hamid080/conceptlab"
 url: "https://github.com/Hamid080/conceptlab"
 license: "PolyForm-Noncommercial-1.0.0"

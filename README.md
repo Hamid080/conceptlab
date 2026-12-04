@@ -1,5 +1,6 @@
 # ConceptLab — Python-First Hybrid Super Learner & Conceptual Framework Workbench
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24830217.svg)](https://doi.org/10.5281/zenodo.24830217)
 [![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-blue.svg)](./LICENSE)
 [![Releases](https://img.shields.io/github/v/release/Hamid080/conceptlab?include_prereleases&label=Releases)](https://github.com/Hamid080/conceptlab/releases)
 
@@ -144,7 +145,7 @@ python3 -m unittest discover -s tests -v
 ### 6. License & Citation
 
 - **License:** ConceptLab is source-available under the **[PolyForm Noncommercial License 1.0.0](./LICENSE)** (`PolyForm-Noncommercial-1.0.0`). It is free for personal, academic, educational, and noncommercial research use. For commercial licensing inquiries, please contact `dsuportr@gmail.com`.
-- **Citation:** If you use ConceptLab in academic work, please use GitHub's **"Cite this repository"** button in the sidebar (powered by [CITATION.cff](./CITATION.cff)).
+- **Citation:** If you use ConceptLab in academic work, please cite DOI **[10.5281/zenodo.24830217](https://doi.org/10.5281/zenodo.24830217)** or use GitHub's **"Cite this repository"** button in the sidebar (powered by [CITATION.cff](./CITATION.cff)).
 
 ---
 

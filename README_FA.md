@@ -213,6 +213,6 @@ python3 -m unittest discover -s tests -v
 
 ## ۶. مجوز استفاده و استناد علمی
 - **مجوز (License):** این پروژه تحت مجوز **[PolyForm Noncommercial License 1.0.0](./LICENSE)** منتشر شده است (رایگان برای استفاده شخصی، آموزشی و پژوهش‌های غیرتجاری؛ برای مجوز تجاری با `dsuportr@gmail.com` تماس بگیرید).
-- **استناد (Citation):** برای استناد علمی از دکمه **Cite this repository** در گیت‌هاب (مبتنی بر فایل [CITATION.cff](./CITATION.cff)) استفاده کنید.
+- **استناد (Citation):** برای استناد علمی از شناسه DOI **[10.5281/zenodo.24830217](https://doi.org/10.5281/zenodo.24830217)** یا دکمه **Cite this repository** در گیت‌هاب (مبتنی بر فایل [CITATION.cff](./CITATION.cff)) استفاده کنید.
 
 </div>
