@@ -6,6 +6,7 @@ import glob
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -102,6 +103,15 @@ def _r_str(text: str) -> str:
     return text.replace("\\", "/").replace('"', '\\"')
 
 
+def get_r_install_url() -> str:
+    """Return the direct CRAN download URL for the current operating system."""
+    if sys.platform == "win32":
+        return "https://cran.r-project.org/bin/windows/base/"
+    if sys.platform == "darwin":
+        return "https://cran.r-project.org/bin/macosx/"
+    return "https://cran.r-project.org/"
+
+
 def find_rscript(custom_path: str = "") -> Optional[str]:
     """Locate Rscript / Rscript.exe on Windows, Linux, macOS, or Termux."""
     candidates: list[str] = []
@@ -135,6 +145,16 @@ def find_rscript(custom_path: str = "") -> Optional[str]:
             matches = sorted(glob.glob(str(Path(wr) / "R" / "R-*" / "bin" / "x64" / "Rscript.exe")), reverse=True)
             matches += sorted(glob.glob(str(Path(wr) / "R" / "R-*" / "bin" / "Rscript.exe")), reverse=True)
             candidates.extend(matches)
+    elif sys.platform == "darwin":
+        candidates.extend(
+            [
+                "/Library/Frameworks/R.framework/Resources/bin/Rscript",
+                "/opt/homebrew/bin/Rscript",
+                "/usr/local/bin/Rscript",
+            ]
+        )
+    else:
+        candidates.extend(["/usr/bin/Rscript", "/usr/local/bin/Rscript"])
 
     for cand in candidates:
         if cand and Path(cand).is_file():
@@ -190,6 +210,7 @@ def get_r_status(
                     "custom": True,
                 }
             )
+        install_url = get_r_install_url()
         return sanitize_json(
             {
                 "available": False,
@@ -198,7 +219,8 @@ def get_r_status(
                 "r_libs_dir": str(libs_dir),
                 "installed_packages": [],
                 "r_learners": learners_out,
-                "message": "R / Rscript not detected. On Windows, install R from https://cran.r-project.org/bin/windows/base/ or set Rscript.exe path.",
+                "install_url": install_url,
+                "message": f"R / Rscript not detected. Built-in Python learners work immediately; install R from {install_url} or set a custom Rscript path to unlock CRAN R learners.",
             }
         )
 
@@ -224,6 +246,7 @@ for (i in seq_len(nrow(ip))) {{
                 "r_libs_dir": str(libs_dir),
                 "installed_packages": [],
                 "r_learners": [{**m, "installed": False} for m in R_LEARNER_CATALOG.values()],
+                "install_url": get_r_install_url(),
                 "message": f"Failed to execute Rscript: {exc}",
             }
         )
@@ -273,6 +296,7 @@ for (i in seq_len(nrow(ip))) {{
             "r_libs_dir": str(libs_dir),
             "installed_packages": installed_pkgs,
             "r_learners": learners_out,
+            "install_url": get_r_install_url(),
             "message": err.strip() if rc != 0 else "R runtime ready.",
         }
     )

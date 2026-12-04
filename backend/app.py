@@ -47,16 +47,16 @@ from .models import (
     new_id,
     sanitize_json,
 )
+from .paths import get_app_version, get_data_root, get_frontend_dir, get_resource_dir
 from .r_runtime import get_r_status, run_r_package_code
 from .storage import ProjectStore
 
-BASE_DIR = Path(__file__).resolve().parent.parent
-FRONTEND_DIR = BASE_DIR / "frontend"
+BASE_DIR = get_resource_dir()
+FRONTEND_DIR = get_frontend_dir()
 
 
 def get_store() -> ProjectStore:
-    data_root = os.environ.get("CONCEPTLAB_DATA_DIR")
-    return ProjectStore(Path(data_root) if data_root else BASE_DIR)
+    return ProjectStore(get_data_root())
 
 
 def json_response(data: Any, status_code: int = 200) -> Response:
@@ -84,7 +84,14 @@ async def index_page(request: Request) -> Response:
 
 
 async def health_check(request: Request) -> Response:
-    return json_response({"status": "ok", "app": "ConceptLab"})
+    return json_response({"status": "ok", "app": "ConceptLab", "version": get_app_version()})
+
+
+async def global_r_status_endpoint(request: Request) -> Response:
+    store = get_store()
+    custom_path = str(request.query_params.get("rscript_path") or "").strip()
+    st = get_r_status(store.root_dir, custom_path=custom_path)
+    return json_response({"r_status": st})
 
 
 async def list_demos(request: Request) -> Response:
@@ -900,6 +907,7 @@ async def combine_saved_models_endpoint(request: Request) -> Response:
 routes = [
     Route("/", index_page, methods=["GET"]),
     Route("/api/health", health_check, methods=["GET"]),
+    Route("/api/r/status", global_r_status_endpoint, methods=["GET"]),
     Route("/api/demos", list_demos, methods=["GET"]),
     Route("/api/projects", list_projects, methods=["GET"]),
     Route("/api/projects", create_project, methods=["POST"]),

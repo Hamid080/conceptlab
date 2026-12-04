@@ -112,6 +112,8 @@ export const api = {
       body: JSON.stringify({ version_id: versionId, stage, prompt }),
     }),
 
+  getGlobalRStatus: (rscriptPath = "") =>
+    request(rscriptPath ? `/api/r/status?rscript_path=${encodeURIComponent(rscriptPath)}` : "/api/r/status"),
   getRStatus: (projectId) => request(`/api/projects/${projectId}/r/status`),
   updateRConfig: (projectId, cfg) =>
     request(`/api/projects/${projectId}/r/config`, {

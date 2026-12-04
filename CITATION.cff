@@ -14,7 +14,7 @@ authors:
     # family-names: "YourLastName"
     # given-names: "YourFirstName"
     # orcid: "https://orcid.org/0000-0000-0000-0000"
-version: "2.3.0"
+version: "3.0.0"
 date-released: "2026-12-04"
 # Add your Zenodo DOI here after Phase 5 release:
 # doi: "10.5281/zenodo.XXXXXXX"

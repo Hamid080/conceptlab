@@ -508,14 +508,15 @@ class TestCausalSuperLearnerAndR(unittest.TestCase):
         self.assertIn("kkt_gap", export_model_csv(res_time, kind="weights"))
 
     def test_frontend_ids_and_live_http_stage4_api(self) -> None:
-        # Static DOM ID consistency check
+        # Static DOM ID consistency check across all frontend JS modules
         html = (ROOT_DIR / "frontend" / "index.html").read_text(encoding="utf-8")
-        app_js = (ROOT_DIR / "frontend" / "js" / "app.js").read_text(encoding="utf-8")
-        graph_js = (ROOT_DIR / "frontend" / "js" / "graph.js").read_text(encoding="utf-8")
-        api_js = (ROOT_DIR / "frontend" / "js" / "api.js").read_text(encoding="utf-8")
+        js_bundle = "\n".join(
+            p.read_text(encoding="utf-8")
+            for p in sorted((ROOT_DIR / "frontend" / "js").glob("*.js"))
+        )
 
-        defined_ids = set(re.findall(r'id="([^"]+)"', html + app_js + graph_js + api_js))
-        referenced_ids = set(re.findall(r'getElementById\([\'"]([^\'"]+)[\'"]\)', app_js + graph_js + api_js))
+        defined_ids = set(re.findall(r'id="([^"]+)"', html + js_bundle))
+        referenced_ids = set(re.findall(r'getElementById\([\'"]([^\'"]+)[\'"]\)', js_bundle))
         missing = sorted(referenced_ids - defined_ids)
         self.assertEqual(missing, [], f"Missing HTML element IDs referenced in JS: {missing}")
 
