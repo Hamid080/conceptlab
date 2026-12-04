@@ -5,6 +5,11 @@ __pycache__/
 *.egg-info/
 dist/
 build/
+*.spec
+*.build/
+*.dist/
+*.onefile-build/
+installer/Output/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
@@ -14,11 +19,29 @@ build/
 venv/
 env/
 
-# Local runtime data (projects, uploaded datasets, local R libraries, LLM keys)
-data/
+# Environment & secrets
+.env
+.env.*
+!.env.example
 
-# Archives & logs
+# Local runtime data & sensitive datasets
+data/
+*.csv
+*.tsv
+*.xlsx
+*.xls
+*.parquet
+*.rds
+*.rda
+*.sqlite
+*.db
+
+# Archives, installers & logs
 *.zip
+*.tar.gz
+*.exe
+*.dmg
+*.AppImage
 *.log
 
 # OS & Editor files

@@ -1,0 +1,33 @@
+cff-version: 1.2.0
+message: "If you use ConceptLab in your research, please cite it using the metadata below."
+title: "ConceptLab: Conceptual Framework & R-Powered Causal Super Learner Workbench"
+abstract: >-
+  Cross-platform local workbench for multi-dataset conceptual framework discovery,
+  interactive causal DAG editing, Repeated Nested Cross-Validation Causal Super Learner
+  modeling (G-Computation, TMLE, DML) with fold-isolated missing data imputation,
+  R integration, and automated framework weakness diagnostics.
+type: software
+# Update the author block with your full name, affiliation, and ORCID when ready:
+authors:
+  - name: "Hamid080"
+    email: "dsuportr@gmail.com"
+    # family-names: "YourLastName"
+    # given-names: "YourFirstName"
+    # orcid: "https://orcid.org/0000-0000-0000-0000"
+version: "2.3.0"
+date-released: "2026-12-04"
+# Add your Zenodo DOI here after Phase 5 release:
+# doi: "10.5281/zenodo.XXXXXXX"
+repository-code: "https://github.com/Hamid080/conceptlab"
+url: "https://github.com/Hamid080/conceptlab"
+license: "PolyForm-Noncommercial-1.0.0"
+keywords:
+  - conceptual-framework
+  - causal-inference
+  - super-learner
+  - tmle
+  - directed-acyclic-graph
+  - epidemiology
+  - nested-cross-validation
+  - missing-data-imputation
+  - r-integration

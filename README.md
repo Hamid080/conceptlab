@@ -1,5 +1,8 @@
 # ConceptLab — Conceptual Framework & R-Powered Causal Super Learner Workbench
 
+[![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-blue.svg)](./LICENSE)
+[![Releases](https://img.shields.io/github/v/release/Hamid080/conceptlab?include_prereleases&label=Releases)](https://github.com/Hamid080/conceptlab/releases)
+
 **Languages:** [English Guide](#english-guide) | [راهنمای فارسی (Persian Guide)](#persian-guide) | [Standalone RTL Persian README](./README_FA.md)
 
 ---
@@ -7,23 +10,41 @@
 <a name="english-guide"></a>
 ## English Guide
 
-**ConceptLab** is a cross-platform (Windows, Linux, macOS, Termux) local web application that turns a series of tabular datasets into an empirically tested conceptual framework and causal prediction pipeline. It combines multi-machine framework discovery, interactive causal DAG editing, an R-integrated **Causal Super Learner** with **Repeated Nested Cross-Validation**, fold-isolated **k-NN missing data imputation**, exact-R `install.packages(...)` support, saved model comparison & combination, and automated weakness diagnostics.
+**ConceptLab** (`Conceptual Framework Lab`) is a local, privacy-preserving desktop/web workbench built for **epidemiologists, biostatisticians, and clinical or social science researchers**. It transforms raw multi-cohort or multi-center tabular datasets into an empirically tested **conceptual framework** and a reproducible **Causal Super Learner** prediction pipeline—100% locally on your machine with zero cloud data leakage.
+
+### Why ConceptLab for Epidemiologists & Researchers?
+- **Empirical Framework Discovery & DAG Studio:** Combines EFA/Promax, partial-correlation networks, PC/Meek causal DAG discovery, and cross-cohort consensus with an interactive DAG editor (`exogenous`, `mediator`, `moderator`, `outcome`, `control`) and automated **backdoor confounder selection** (excluding mediators and colliders).
+- **TRIPOD+AI & Van Calster (2025) Rigor:** Pre-modeling **Riley (2018)** sample-size & missingness audit, natural outcome prevalence (no synthetic SMOTE distortion), strictly **fold-isolated outcome-free imputation** (Gower k-NN, MICE, Random Forest), **Repeated Nested Cross-Validation**, untouched holdout evaluation with bootstrap 95% CIs, calibration curves, and Decision Curve Analysis (DCA).
+- **Doubly Robust Causal Inference & R Integration:** Cross-fitted **G-Computation**, **TMLE** (ATE, RR, OR), and **DML** for continuous exposures, alongside 8 zero-setup built-in learners and an in-app **R Package Console** (`install.packages(...)`).
 
 ---
 
-### 1. Windows Setup & One-Click Launch
+### 1. Installation & Prerequisites
+
+#### Prerequisite: Install R (Recommended / Required for R Learners)
+ConceptLab's 8 core Python learners run out of the box, and **R** is required to unlock CRAN R learners (`glmnet`, `ranger`, `xgboost`, `SuperLearner`, `mgcv`, `e1071`) and custom R models:
+- **Download R directly from CRAN:** <https://cran.r-project.org/> (Windows: <https://cran.r-project.org/bin/windows/base/> | macOS: <https://cran.r-project.org/bin/macosx/> | Linux: `r-base` via your package manager).
+- ConceptLab automatically detects `Rscript` (`PATH`, `R_HOME`, or standard install folders), or you can specify its path inside the app's **`R Packages`** modal.
+
+#### Option A: Download from GitHub Releases (Recommended)
+1. Download the latest release package from **[GitHub Releases](https://github.com/Hamid080/conceptlab/releases)**.
+2. **Windows:** Extract the downloaded `.zip` archive (or run the setup installer when available) and double-click **`start_windows.bat`**.
+3. **Bypassing Unsigned-App OS Warnings (until code-signed builds are added):**
+   - **Windows SmartScreen:** Click **`More info`** → **`Run anyway`**.
+   - **macOS Gatekeeper:** If macOS reports an unidentified developer, right-click the app/script → **`Open`** (or go to **System Settings → Privacy & Security → Open Anyway**, or run `xattr -cr <path-to-ConceptLab>` in Terminal).
+
+#### Option B: Windows Source Setup & One-Click Launch
 
 #### Step 1: Install Python (3.10+)
 1. Download Python for Windows from <https://www.python.org/downloads/windows/>.
 2. On the first installer screen, check **`Add Python to PATH`** (or `Add python.exe to PATH`), then click **Install Now**.
 
-#### Step 2 (Optional, Recommended): Install R for Windows
-To use the built-in **R Package Console** (`install.packages(...)`) and real CRAN R learners (`glmnet`, `ranger`, `xgboost`, `SuperLearner`, `e1071`, etc.):
-1. Download and install R for Windows from <https://cran.r-project.org/bin/windows/base/>.
+#### Step 2: Confirm R Installation
+1. Ensure R is installed from <https://cran.r-project.org/bin/windows/base/>.
 2. ConceptLab automatically scans `PATH`, `R_HOME`, and `C:\Program Files\R\R-*\bin\x64\Rscript.exe`. You can also set a custom path anytime inside the app's **`R Packages`** modal.
 
 #### Step 3: Unzip & Double-Click Start
-1. Extract `ConceptLab_Windows_Ready.zip` into any folder on your PC.
+1. Extract the release archive (or clone this repository) into any folder on your PC.
 2. Open the extracted `conceptual_framework_lab` folder.
 3. Double-click **`start_windows.bat`** (or run `setup_windows.ps1` in PowerShell first).
 
@@ -109,10 +130,18 @@ cd conceptual_framework_lab
 python3 -m unittest discover -s tests -v
 ```
 
-- **Windows SmartScreen warning on `start_windows.bat`**: Click *More info* → *Run anyway*.
+- **Windows SmartScreen warning on `start_windows.bat` or executables**: Click *More info* → *Run anyway*.
+- **macOS Gatekeeper warning**: Right-click → *Open*, or allow under *System Settings → Privacy & Security → Open Anyway* (or `xattr -cr <app-folder>`).
 - **`Python was not found`**: Re-run Python installer with *Add Python to PATH* checked, then reopen terminal.
 - **Custom port**: `.venv\Scripts\python.exe run.py --port 9000 --open-browser`
 - **Offline mode**: All statistical/ML engines and the Co-Pilot work 100% locally offline without any API keys.
+
+---
+
+### 6. License & Citation
+
+- **License:** ConceptLab is source-available under the **[PolyForm Noncommercial License 1.0.0](./LICENSE)** (`PolyForm-Noncommercial-1.0.0`). It is free for personal, academic, educational, and noncommercial research use. For commercial licensing inquiries, please contact `dsuportr@gmail.com`.
+- **Citation:** If you use ConceptLab in academic work, please use GitHub's **"Cite this repository"** button in the sidebar (powered by [CITATION.cff](./CITATION.cff)).
 
 ---
 
@@ -123,13 +152,17 @@ python3 -m unittest discover -s tests -v
 
 **(برای مطالعه نسخه مجزای راست‌به‌چپ فارسی، فایل [README_FA.md](./README_FA.md) را باز کنید.)**
 
-**کانسپت‌لب (ConceptLab)** یک نرم‌افزار وب محلی (قابل اجرا روی ویندوز، لینوکس، مک و ترموکس) برای کشف چارچوب مفهومی از روی چند مجموعه‌داده، طراحی گراف علی (DAG)، اجرای **سوپرلرنر علی (Causal Super Learner)** با **اعتبارسنجی متقابل تودرتوی تکراری (Repeated Nested CV)**، نصب مستقیم پکیج‌های **R** با کد دقیق R، جایگذاری داده‌های گم‌شده با روش **k-NN**، ذخیره/مقایسه/ترکیب مدل‌ها، و عیب‌یابی و اصلاح نقاط ضعف چارچوب است.
+**کانسپت‌لب (ConceptLab)** یک میزکار محلی و امن برای **اپیدمیولوژیست‌ها، آمارشناسان زیستی و پژوهشگران بالینی و علوم رفتاری** است که مجموعه‌داده‌های جدولی چندمرکزی یا چندموجی را به‌صورت کاملاً محلی (بدون ارسال داده به ابر) به یک **چارچوب مفهومی آزمون‌شده** و پایپ‌لاین **سوپرلرنر علی (Causal Super Learner)** با اعتبارسنجی متقابل تودرتوی تکراری (**Repeated Nested CV**)، نصب مستقیم پکیج‌های **R**، جایگذاری داده‌های گم‌شده بدون نشت داده، مقایسه/ترکیب مدل‌ها، و عیب‌یابی خودکار تبدیل می‌کند.
 
-### ۱. نصب و راه‌اندازی سریع روی ویندوز
-1. **نصب پایتون (`3.10+`)**: از لینک `https://www.python.org/downloads/windows/` دانلود و نصب کنید و حتماً در صفحه اول تیک **`Add Python to PATH`** را بزنید.
-2. **نصب R برای ویندوز (اختیاری برای اجرای پکیج‌های R)**: از `https://cran.r-project.org/bin/windows/base/` نصب کنید. برنامه به‌طور خودکار `Rscript.exe` را پیدا می‌کند (یا می‌توانید مسیرش را در بخش `R Packages` وارد کنید).
+### ۱. دانلود از GitHub Releases، پیش‌نیازها و نصب روی ویندوز
+- **دانلود آخرین نسخه:** از بخش **[GitHub Releases](https://github.com/Hamid080/conceptlab/releases)** فایل انتشار را دریافت کنید.
+1. **نصب زبان R (پیشنهادی / پیش‌نیاز برای یادگیرنده‌های R)**: از سایت رسمی CRAN دانلود و نصب کنید: `https://cran.r-project.org/` (ویندوز: `https://cran.r-project.org/bin/windows/base/` | مک: `https://cran.r-project.org/bin/macosx/`). برنامه به‌طور خودکار `Rscript` را پیدا می‌کند (یا می‌توانید مسیرش را در بخش `R Packages` وارد کنید).
+2. **نصب پایتون (`3.10+`)** *(در اجرای از سورس)*: از لینک `https://www.python.org/downloads/windows/` دانلود و نصب کنید و حتماً در صفحه اول تیک **`Add Python to PATH`** را بزنید.
 3. **اجرای برنامه و آپدیت هوشمند**: فایل زیپ را اکسترکت کنید، وارد پوشه `conceptual_framework_lab` شوید و روی **`start_windows.bat`** دابل‌کلیک کنید. در اجراهای بعدی، مراحل انجام‌شده (`.venv` و پکیج‌های نصب‌شده) به‌صورت خودکار **رد (SKIP)** می‌شوند تا برنامه فوراً بالا بیاید.
-4. **به‌روزرسانی نسخه قبلی بدون پاک شدن داده‌ها**: اگر نسخه جدیدتر ZIP را دانلود کردید، کافی است روی **`update_windows.bat`** دابل‌کلیک کنید و مسیر پوشه نصب قبلی را وارد کنید (یا فایل‌های ZIP جدید را روی پوشه قبلی اکسترکت کنید)؛ فقط کدهای برنامه آپدیت می‌شوند و **محیط `.venv`، پروژه‌ها و مدل‌های ذخیره‌شده (`data/projects`) و پکیج‌های نصب‌شده R (`data/r_libs`) کاملاً حفظ می‌شوند**! اگر مسیر پوشه جدیدی بدهید، از صفر نصب می‌کند.
+4. **عبور از هشدارهای امنیتی سیستم‌عامل (برای فایل‌های امضانشده):**
+   - **ویندوز (SmartScreen):** روی **`More info`** و سپس **`Run anyway`** کلیک کنید.
+   - **مک (Gatekeeper):** روی برنامه راست‌کلیک کرده و **`Open`** را بزنید (یا از *System Settings → Privacy & Security → Open Anyway* اجازه اجرا بدهید).
+5. **به‌روزرسانی نسخه قبلی بدون پاک شدن داده‌ها**: اگر نسخه جدیدتر ZIP را دانلود کردید، کافی است روی **`update_windows.bat`** دابل‌کلیک کنید و مسیر پوشه نصب قبلی را وارد کنید (یا فایل‌های ZIP جدید را روی پوشه قبلی اکسترکت کنید)؛ فقط کدهای برنامه آپدیت می‌شوند و **محیط `.venv`، پروژه‌ها و مدل‌های ذخیره‌شده (`data/projects`) و پکیج‌های نصب‌شده R (`data/r_libs`) کاملاً حفظ می‌شوند**! اگر مسیر پوشه جدیدی بدهید، از صفر نصب می‌کند.
 
 ### ۲. نصب پکیج‌های R با همان دستور دقیق محیط R
 روی دکمه **`R Packages`** در بالای صفحه کلیک کنید و همان دستورات استاندارد R را اجرا کنید:
@@ -170,7 +203,12 @@ python3 -m unittest discover -s tests -v
 
 <div dir="rtl">
 
-- اگر ویندوز هنگام اجرای `start_windows.bat` هشدار SmartScreen داد، روی **More info** و سپس **Run anyway** بزنید.
+- اگر ویندوز هنگام اجرای `start_windows.bat` یا فایل نصبی هشدار SmartScreen داد، روی **More info** و سپس **Run anyway** بزنید.
+- در مک (Gatekeeper)، روی فایل راست‌کلیک کرده و **Open** را بزنید یا از *System Settings → Privacy & Security → Open Anyway* اجازه اجرا بدهید.
 - برای تغییر پورت از دستور `.venv\Scripts\python.exe run.py --port 9000 --open-browser` استفاده کنید.
+
+### ۵. مجوز استفاده و استناد علمی
+- **مجوز (License):** این نرم‌افزار تحت مجوز **[PolyForm Noncommercial License 1.0.0](./LICENSE)** منتشر شده است (رایگان برای استفاده‌های شخصی، دانشگاهی و پژوهش‌های غیرتجاری؛ برای استفاده تجاری تماس بگیرید: `dsuportr@gmail.com`).
+- **استناد (Citation):** از دکمه **Cite this repository** در صفحه گیت‌هاب (فایل [CITATION.cff](./CITATION.cff)) استفاده کنید.
 
 </div>
