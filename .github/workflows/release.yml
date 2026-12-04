@@ -1,0 +1,111 @@
+name: Release Build & Publish
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact_name: conceptlab-windows
+            artifact_path: dist/ConceptLab-Windows-Setup.exe
+          - os: macos-latest
+            artifact_name: conceptlab-macos
+            artifact_path: dist/ConceptLab-macOS.dmg
+          - os: ubuntu-latest
+            artifact_name: conceptlab-linux
+            artifact_path: dist/ConceptLab-Linux.tar.gz
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Create virtual environment & install build dependencies
+        run: |
+          uv venv --python 3.12
+          uv pip install -r requirements_windows.txt pyinstaller
+
+      - name: Build & smoke-test (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          .\.venv\Scripts\python.exe scripts/build.py --smoke-test
+
+      - name: Build Windows Installer (Inno Setup)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          $version = (Get-Content VERSION -Raw).Trim()
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc) {
+            $defaultPath = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $defaultPath) {
+              $iscc = $defaultPath
+            } else {
+              choco install innosetup -y --no-progress
+              $iscc = $defaultPath
+            }
+          }
+          & $iscc "/DMyAppVersion=$version" "installer\windows.iss"
+          if (-not (Test-Path "dist\ConceptLab-Windows-Setup.exe")) {
+            throw "Inno Setup did not produce dist\ConceptLab-Windows-Setup.exe"
+          }
+
+      - name: Build, smoke-test & package (macOS / Linux)
+        if: matrix.os != 'windows-latest'
+        shell: bash
+        run: |
+          .venv/bin/python scripts/build.py --smoke-test --package
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.artifact_path }}
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256 checksums
+        working-directory: release-assets
+        run: |
+          ls -lh
+          sha256sum ConceptLab-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attach artifacts to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/ConceptLab-Windows-Setup.exe
+            release-assets/ConceptLab-macOS.dmg
+            release-assets/ConceptLab-Linux.tar.gz
+            release-assets/SHA256SUMS.txt
